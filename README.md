@@ -825,7 +825,7 @@ A control-room style page: the GB transmission network at true scale with modell
 
 - `wall.py`, `osm_sites.py`, `dno_data.py`, `etys.py`, `grid_wall.html`, `build_network.py`, `grid_network.json`, `node_names_seed.json`, `start_wall.bat` — the transmission wall; see *Transmission wall*.
 - `balancing.py` — the balancing-costs module (NESO and Elexon fetchers, estimates, events); see *Balancing costs*.
-- `gas_storage.py` — the gas storage module; see *Gas storage*. (`gas_storage.html`, the old pop-up page, is no longer used.)
+- `gas_storage.py` — the gas storage module; see *Gas storage*. (`gas_storage.html`, the old pop-up page, was deleted at 261129.1; `/gas-storage` and `/gas_storage.html` still redirect to the dashboard's gas page.)
 - `CHANGELOG.md` — what changed and when, with each file's own build history at the end.
 - `WEATHER_ALERT_DESIGN.md` — how the rain engine works: gauges, sea points, tracking, the approach alert and its tuning values.
 - `KNOWN_ISSUES.md` — known issues and open questions.
