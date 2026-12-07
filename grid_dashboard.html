@@ -3,7 +3,7 @@
 <head>
 <!--
   GB Energy Monitor
-  Build 261122.6  (version = YYMMDD.N in UT; bump on every change to this file)
+  Build 261207.1  (version = YYMMDD.N in UT; bump on every change to this file)
   Change history: CHANGELOG.md
   Copyright (c) 2026 Andy Smith, G7IZU
 
@@ -1769,6 +1769,8 @@
   .rn-dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--ok)}
   .rn-dot.partial{background:var(--warn)}
   .rn-dot.full{background:var(--crit)}
+  .rn-dot.suspect{background:var(--crit);box-shadow:0 0 0 2px rgba(255,92,108,.28)}
+  .rn-rej{color:var(--warn)}
   /* no report for over 3 h: dim the gauge name */
   .rn .rn-nm.rn-gone{color:var(--ink-dim)}
   /* rain-alert mute switch in the gauge plot header */
@@ -3041,6 +3043,34 @@ async function pollFrequencyFast(){
 
 const $ = s => document.querySelector(s);
 const cssv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || "#888";
+
+/* ---- axis ticks that cannot run away ---------------------------------------
+   Every y grid on this page used to pick its step from a fixed ladder with a top
+   rung — `ymax>4?1:…`, `hi>200?50:…`, `nice.find(n=>n>=rawStep)||1000`. The step
+   then stops growing while the data does not, so the number of gridlines grows
+   with the data without limit. On 7 Dec 2026 EA gauge 49151 published 19,992,130 mm
+   in a 15-minute bucket; the rain plot's step was capped at 1, so clicking that
+   gauge asked the canvas for about 23 million strokes and labels and locked the
+   page until it was closed (Andy, 7 Dec).
+
+   axStep walks a 1-2-5 ladder off the decade of max/want, so it scales to any
+   magnitude; axTicks is the loop itself, hard-capped at AX_MAX_LINES whatever the
+   data does. A chart drawn through axTicks cannot hang, however bad its input.
+   (wxRainPlot already worked this way — capped range, fixed grid steps.) */
+const AX_MAX_LINES = 64;
+function axStep(max, want){
+  const m = Math.abs(+max) || 0, k = want || 5;
+  if(!(m > 0) || !isFinite(m)) return 1;
+  const raw = m / k, p = Math.pow(10, Math.floor(Math.log10(raw))), r = raw / p;
+  return (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * p;
+}
+function axTicks(max, want, inclusive){
+  const m = +max, st = axStep(m, want), out = [];
+  if(!isFinite(m) || !(st > 0)) return [0];
+  for(let v = 0, i = 0; (inclusive === false ? v < m : v <= m) && i < AX_MAX_LINES; v += st, i++) out.push(v);
+  return out.length ? out : [0];
+}
+function axDec(step){ return step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3; }
 const fmt = (n,d=0)=> n==null||isNaN(n)?"—":Number(n).toLocaleString("en-GB",{minimumFractionDigits:d,maximumFractionDigits:d});
 const gw = mw => mw==null?"—":(mw/1000).toFixed(2);
 // trend arrow for a 1-hour delta. `dead` = flat threshold.
@@ -3330,6 +3360,12 @@ async function refreshUtilData(){
       const watch=p.watch ? {areas:p.watch.areas||[], liveOps:[...liveOps], activeIds,
         matches:(p.watch.matches||[]).filter(m=>!muted.has(m.dno) && !PC_DONE_RE.test(m.status||""))} : null;
       pcSummary={off:unOff+plOff, unOff, unInc, plOff, plInc, near, watch,
+                 // demand-disconnection verdict and its inputs (server-side; see
+                 // powercuts.mass_disconnection). null on an older server — never read as
+                 // "all clear".
+                 mass:p.mass||null, esc:p.escalation||null, degraded:p.degraded||null,
+                 uncounted:(p.national&&p.national.uncounted_operators)||null,
+                 sectors:(p.national&&p.national.sectors_affected)||null,
                  cutsHr, unCutsHr, restoredHr, restoredHrAll:restoredExMuted, flashRate, hasUn,
                  climbRegions: pcTopRegions(opNew, 1), worstRegions: pcTopRegions(opOff, 1),
                  majorOps, mutedNames:[...muted].map(d=>PC_OP_NAME[d]||d)};
@@ -3340,6 +3376,8 @@ async function refreshUtilData(){
   let pcWind=null;
   try{ const wc=await fetch("/api/windcuts").then(r=>r.json()); if(wc && !wc.error) pcWind=wc.wind||null; }catch(e){ /* wind optional */ }
   try{ if(Alarm && Alarm.evaluatePowerCuts) Alarm.evaluatePowerCuts(pcSummary, pcWind, LAST_RISK, pcInclPlanned); }catch(e){}
+  try{ if(Alarm && Alarm.evaluateMassDisconnect) Alarm.evaluateMassDisconnect(
+         pcSummary&&pcSummary.mass, pcSummary&&pcSummary.esc, pcSummary&&pcSummary.degraded); }catch(e){}
   try{ if(Alarm && Alarm.evaluatePowerCutsNear && pcSummary) Alarm.evaluatePowerCutsNear(pcSummary.near); }catch(e){}
   try{ if(Alarm && Alarm.evaluatePowerCutsWatch && pcSummary && pcSummary.watch) Alarm.evaluatePowerCutsWatch(pcSummary.watch); }catch(e){}
   buildHeaderSummaries();
@@ -4637,12 +4675,11 @@ function drawPriceHistory(hist){
   const x=i=>padL+plotW*i/(hist.length-1);
   // y grid + labels (£) — pick a round step so ~4 lines show
   g.font="9px ui-monospace,monospace"; g.textBaseline="middle";
-  const step = hi>200?50 : hi>100?25 : hi>40?10 : 5;
-  for(let v=0; v<hi; v+=step){
+  axTicks(hi, 5, false).forEach(v=>{
     g.strokeStyle="rgba(90,110,140,.12)"; g.lineWidth=1;
     g.beginPath(); g.moveTo(padL,y(v)); g.lineTo(w,y(v)); g.stroke();
     g.fillStyle="#566277"; g.textAlign="right"; g.fillText(v, padL-5, y(v));
-  }
+  });
   // x-axis time labels: first, middle, last (HH:MM from timestamps)
   const lab=iso=>{try{return new Date(iso).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});}catch(e){return"";}};
   g.textBaseline="alphabetic"; g.fillStyle="#566277";
@@ -5719,18 +5756,16 @@ function octoDrawCost(sel, s, colour){
   // Y grid + £ labels (aim ~5 lines). Costs are in pence; ranges span from
   // fractions of a penny (gas half-hours) to hundreds of pence (daily totals).
   g.font="9px "+cssv("--mono"); g.textBaseline="middle"; g.textAlign="right";
-  const rawStep=hi/5;
-  const nice=[0.1,0.2,0.5,1,2,5,10,20,25,50,100,200,250,500,1000];
-  const step=nice.find(n=>n>=rawStep)||1000;
+  const step=axStep(hi,5);
   const dec = step<1 ? 3 : (step<100 ? 2 : 0);
-  for(let v=0; v<=hi; v+=step){
+  axTicks(hi,5).forEach(v=>{
     const y=padT+plotH*(1-v/hi);
     g.strokeStyle="rgba(90,110,140,.13)"; g.beginPath(); g.moveTo(padL,y); g.lineTo(w-padR,y); g.stroke();
     g.fillStyle="#7c8aa0";
     let lbl="£"+(v/100).toFixed(dec);
     lbl=lbl.replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
     g.fillText(lbl, padL-5, y);
-  }
+  });
   // axis lines
   g.strokeStyle="rgba(120,140,170,.4)"; g.lineWidth=1;
   g.beginPath(); g.moveTo(padL,padT); g.lineTo(padL,padT+plotH); g.lineTo(w-padR,padT+plotH); g.stroke();
@@ -6249,12 +6284,12 @@ function cgDrawProfiles(pr){
 function cgAxes(g,w,ht,ymax,padL,padB,padT,unit){
   const plotW=w-padL-8, plotH=ht-padB-padT;
   g.font="9px "+cssv("--mono"); g.textAlign="right"; g.textBaseline="middle";
-  const step = ymax>4?1 : ymax>2?0.5 : ymax>1?0.25 : ymax>0.4?0.1 : 0.05;
-  for(let v=0; v<=ymax; v+=step){
+  const step = axStep(ymax,5);
+  axTicks(ymax,5).forEach(v=>{
     const y=padT+plotH*(1-v/(ymax||1));
     g.strokeStyle="rgba(90,110,140,.12)"; g.beginPath(); g.moveTo(padL,y); g.lineTo(w-8,y); g.stroke();
-    g.fillStyle="#566277"; g.fillText(v.toFixed(step<0.1?2:(step<1?1:0)), padL-5, y);
-  }
+    g.fillStyle="#566277"; g.fillText(v.toFixed(axDec(step)), padL-5, y);
+  });
   g.strokeStyle="rgba(90,110,140,.3)"; g.beginPath(); g.moveTo(padL,padT); g.lineTo(padL,padT+plotH); g.lineTo(w-8,padT+plotH); g.stroke();
   return {plotW, plotH};
 }
@@ -6784,8 +6819,10 @@ function gsDrawColumn(NS,S,g,wOf,conn,FSc,cw){
   T(X0,88,twh(uk.stock_gwh)+" TWh",SC,27,"start",M);       // the stock is the headline; % second
   T(X0+152,86,(uk.pct!=null?"≈"+uk.pct+"%":"—")+" of "+twh(uk.cap_gwh)+" TWh"+(uk.rough_paused?" · Rough paused":""),"var(--ink-dim)",14,"start",M);
   const dg=d.days_of_gas;
-  if(dg){ T(X0,108,"Days of gas at today's demand: "+dg.total_days.toFixed(1),"var(--ink)",12.5,"start",M);
-           T(X0,124,"storage "+dg.storage_days.toFixed(1)+" · LNG tanks "+dg.lng_days.toFixed(1)+" · if other supply stops","var(--ink-dim)",12.5,"start",M); }
+  if(dg){ T(X0,108,gsvCoverShort(dg)+": "+gsvRng(dg.total_days,dg.total_days_low,dg.total_days_high),"var(--ink)",12.5,"start",M);
+           T(X0,124,"storage "+gsvRng(dg.storage_days,dg.days_low,dg.days_high)+" · LNG tanks "+gsvF1(dg.lng_days)
+                    +(dg.total_empty_day?" · empty "+gsvEmpty(dg.total_empty_day):"")
+                    +" · if other supply stops","var(--ink-dim)",12.5,"start",M); }
   const live={}, capm={};
   (g.supply_sources||[]).forEach(x=>{ const k=String(x.raw||"").toUpperCase();
     live[k]=x.mcm_d||0; if(x.cap&&x.cap.mcm_d>0) capm[k]=x.cap.mcm_d; });
@@ -7367,8 +7404,8 @@ function gsvUK(D){
   return '<div class="card"><div class="head"><span class="ttl">UK · storage and LNG</span><span class="src">National Gas · stock at the start of gas day '+gsDay(uk.stock_day)+'</span></div><div class="kpis">'+
     '<div class="kpi hero"><div class="lab">GB storage stock</div><div class="big">'+twh(uk.stock_gwh)+' TWh</div>'+
       '<div class="sub">≈'+uk.pct+'% of '+twh(uk.cap_gwh)+' TWh capacity · '+(uk.rough_paused?"Rough paused":"incl. Rough")+'</div></div>'+
-    '<div class="kpi"><div class="lab">Days of gas at today\'s demand</div><div class="big">'+(dg?dg.total_days.toFixed(1):"—")+'</div>'+
-      '<div class="sub">'+(dg?'storage '+dg.storage_days.toFixed(1)+' · LNG tanks '+dg.lng_days.toFixed(1)+' · if all other supply stopped ('+gsvF1(dg.demand_mcm_d)+' mcm/d)':"needs the live demand figure")+'</div></div>'+
+    '<div class="kpi"><div class="lab">'+gsvCoverLabel(dg)+'</div><div class="big">'+(dg?gsvRng(dg.total_days,dg.total_days_low,dg.total_days_high):"—")+'</div>'+
+      '<div class="sub">'+(dg?'storage '+gsvRng(dg.storage_days,dg.days_low,dg.days_high)+' · LNG tanks '+gsvF1(dg.lng_days)+' · if all other supply stopped ('+gsvCoverBasis(dg)+')'+gsvCoverNote(dg,uk):"needs the live demand figure")+'</div></div>'+
     '<div class="kpi"><div class="lab">LNG tanks · all terminals</div><div class="big" style="color:var(--accent)">'+(ln.stock_gwh!=null?twh(ln.stock_gwh)+" TWh":"—")+'</div>'+
       '<div class="sub">'+(ln.days_at_sendout!=null?"~"+Math.round(ln.days_at_sendout)+" d at today's send-out · ":"")+'tankers unloaded '+gsDay(ln.inflow_day)+': '+(ln.inflow_gwh!=null?Math.round(ln.inflow_gwh)+" GWh":"—")+(ln.last_cargo?" · last cargo "+(ln.last_cargo.terminal?gsvEsc(ln.last_cargo.terminal)+", ":"")+gsDay(ln.last_cargo.day):"")+'</div></div>'+
     '<div class="kpi"><div class="lab">Storage can deliver</div><div class="big">'+gsvF1(uk.deliv_mcm_d)+'<span style="font-size:13px;color:var(--ink-dim)"> mcm/d</span></div>'+
@@ -7428,18 +7465,18 @@ function gsvTrend(D){
   const nbItem=(name,pct,days,ly,est,col)=>'<div><div class="t"><span>'+gsvEsc(name)+'</span><span'+(est?' style="color:var(--store)"':'')+'>'+
     (pct==null?"—":(est?"≈":"")+Number(pct).toFixed(est?0:1)+"%")+' · '+(days==null?"—":days)+'</span></div>'+
     '<div class="track'+(est?" est":"")+'"><div class="f" style="width:'+Math.max(0,Math.min(100,pct||0))+'%;background:'+(col||"var(--accent)")+'"></div>'+(ly!=null?'<div class="ly" style="left:'+Math.min(ly,99.6)+'%"></div>':"")+'</div></div>';
-  const nbs=[nbItem("GB (est.)",uk?uk.pct:null,uk&&uk.avg_use_days!=null?uk.avg_use_days.toFixed(1)+" d*":null,null,true,"var(--store)")]
+  const nbs=[nbItem("GB (est.)",uk?uk.pct:null,gsvGbDays(uk)!=null?Number(gsvGbDays(uk)).toFixed(1)+" d*":null,null,true,"var(--store)")]
     .concat(["NL","BE","FR","DE"].filter(c=>cty[c]).map(c=>nbItem(cty[c].name,cty[c].full,cty[c].days!=null?Math.round(cty[c].days)+" d":null,cty[c].ly)));
   let lg='<span><i style="background:#3fb6c9;height:3px"></i>'+season(0)+' (last 12 months)</span>';
   for(let k=1;k<=5;k++) lg+='<span><i style="background:'+GSV_YC[k-1]+';opacity:'+GSV_YO[k-1]+';height:2px"></i>'+season(k)+'</span>';
   lg+='<span><i style="border-top:2px dashed #8595a8;height:0"></i>5-year average</span><span><i style="background:#28394d;opacity:.8;height:10px;width:14px"></i>5-year range</span>';
   return '<div class="trend"><div class="chart"><div class="lg">'+lg+'</div>'+gsvChart(trend)+'</div><div class="side">'+
     '<div class="kpi"><div class="lab">EU storage</div><div class="big" style="color:var(--accent);font-size:32px">'+gsvF1(e.full)+'%</div><div class="sub">'+gsvF1(e.stock_twh)+' of '+gsvF1(e.wgv_twh)+' TWh · gas day '+gsDay(e.gas_day)+'</div></div>'+
-    '<div class="kpi"><div class="lab">Days of storage at average use</div><div class="big">'+(e.days!=null?Math.round(e.days)+" days":"—")+'</div><div class="sub">if all inflows stopped, at average daily use (yearly use ÷ 365); fewer in a cold spell</div></div>'+
+    '<div class="kpi"><div class="lab">Days of storage</div><div class="big">'+(e.days!=null?Math.round(e.days)+" days":"—")+'</div><div class="sub">if all inflows stopped, spending the stock day by day at each month\'s own typical demand'+(e.empty_day?" — empty "+gsvEmpty(e.empty_day):"")+((e.days_month!=null&&e.use_shape&&Math.abs(e.days_month-e.days)>=1)?" ("+Math.round(e.days_month)+" d if this month\'s rate held all the way)":"")+'; fewer in a cold spell</div></div>'+
     '<div class="kpi rows"><div><span>net flow</span><span class="'+(e.net_gwh_d>=0?"in":"out")+'">'+(e.net_gwh_d==null?"—":gsvSgn(e.net_gwh_d,0)+" GWh/d "+(e.net_gwh_d>=0?"in":"out"))+'</span></div>'+
     '<div><span>same day last year</span><span>'+gsvF1(e.ly)+'%</span></div><div><span>5-year range</span><span>'+gsvF1(e.band_lo)+'–'+gsvF1(e.band_hi)+'%</span></div><div><span>5-year average</span><span>'+gsvF1(e.band_mean)+'%</span></div></div>'+flag+
-    '</div></div><div class="kpi" style="margin-top:14px"><div class="lab" style="margin-bottom:10px">Neighbours · % full · days at average use <span class="dim" style="text-transform:none;letter-spacing:0">▏ = same day last year</span></div><div class="nb">'+nbs.join("")+'</div>'+
-    '<div class="note-s">* GB: National Gas storage stock (Rough paused) ÷ 12-month average NTS demand, which includes exports, so GB\'s own figure is a little higher. Others: GIE stock ÷ the country\'s average daily use. GIE holds only three of the UK sites, so GB comes from National Gas.</div></div>';
+    '</div></div><div class="kpi" style="margin-top:14px"><div class="lab" style="margin-bottom:10px">Neighbours · % full · days left <span class="dim" style="text-transform:none;letter-spacing:0">▏ = same day last year</span></div><div class="nb">'+nbs.join("")+'</div>'+
+    '<div class="note-s">'+gsvDaysBasis(uk,eu)+' GIE holds only three of the UK sites, so GB comes from National Gas.</div></div>';
 }
 // Where a country's storage is heading, from gas_storage._forecast_country(): the median of six
 // analogue winters replayed from today, with the spread as a band. The bottom of a winter is flat
@@ -7627,7 +7664,7 @@ function gsvFcPlot(code){
 function gsvCountry(D){
   const uk=D.uk, e=D.eu.eu, dm=gsvCty==="days";
   const rows=(D.eu.countries||[]).map(c=>Object.assign({},c));
-  if(uk) rows.push({name:"GB (est.)",full:uk.pct,ly:null,days:uk.avg_use_days,stock_twh:uk.stock_gwh/1000,net_gwh_d:null,gb:true});
+  if(uk) rows.push({name:"GB (est.)",full:uk.pct,ly:null,days:gsvGbDays(uk),stock_twh:uk.stock_gwh/1000,net_gwh_d:null,gb:true});
   if(dm) rows.sort((a,b)=>(b.days==null?-1:b.days)-(a.days==null?-1:a.days));
   else rows.sort((a,b)=>(b.full||0)-(a.full||0));
   rows.unshift({name:"Europe (EU)",full:e.full,ly:e.ly,days:e.days,stock_twh:e.stock_twh,net_gwh_d:e.net_gwh_d,eu:true});
@@ -7653,11 +7690,126 @@ function gsvCountry(D){
   // column names what it is showing. It flips back in the autumn on its own. Andy, 21 Nov.
   const fcR=rows.filter(r=>r.forecast), fcFill=fcR.filter(r=>r.forecast.filling).length;
   const fcTh=(fcR.length&&fcFill*2>fcR.length)?"forecast maximum":"forecast minimum";
-  const th=dm?'days left at average use · bar to '+GSV_DMAX+' d · ┊ 7 · 30 · 60 · 90 d':'% full · ▏ same day last year';
-  const note=dm?'Days left = storage ÷ the country\'s average daily use (GIE\'s yearly consumption ÷ 365), as if every inflow stopped. Winter use runs well above the yearly average, so in a cold spell the real figure is shorter, and no country can draw faster than its storage\'s withdrawal capacity. Countries that store gas for their neighbours (Austria, Hungary, Czechia, Slovakia) show long cover that isn\'t all theirs to use. GB*: National Gas stock ÷ 12-month average NTS demand, incl. exports; GB % is estimated (Rough paused).'
-    :'Days at average use = storage ÷ the country\'s average daily use, as if every inflow stopped (GB*: National Gas stock ÷ 12-month average NTS demand, incl. exports). Countries that store gas for their neighbours (Austria, Hungary, Czechia, Slovakia) show long cover. GB % is estimated (National Gas stock ÷ site capacities; Rough paused).';
+  const th=dm?'days left · bar to '+GSV_DMAX+' d · ┊ 7 · 30 · 60 · 90 d':'% full · ▏ same day last year';
+  const note=dm?'Days left = the stock spent day by day at each calendar month\'s own typical demand, as if every inflow stopped — so cover reaching into January is spent at January\'s rate, not at this month\'s. A cold spell runs above even the month\'s own average, and no country can draw faster than its storage\'s withdrawal capacity. Countries that store gas for their neighbours (Austria, Hungary, Czechia, Slovakia) show long cover that isn\'t all theirs to use. '+gsvDaysBasis(uk,D.eu)+' GB % is estimated (Rough paused).'
+    :'Days left = the stock spent day by day at each month\'s own typical demand, as if every inflow stopped. '+gsvDaysBasis(uk,D.eu)+' Countries that store gas for their neighbours (Austria, Hungary, Czechia, Slovakia) show long cover. GB % is estimated (National Gas stock ÷ site capacities; Rough paused).';
   return sw+'<div style="overflow-x:auto"><table class="cty"><thead><tr><th>Country</th><th class="bar">'+th+'</th><th>% full</th><th>vs last year</th><th>days at avg use</th><th class="col-stock">stock TWh</th><th>net GWh/d</th><th>'+fcTh+'</th></tr></thead><tbody>'+
     rows.map(tr).join("")+'</tbody></table></div><div class="fcplot" id="gsvFcPlot" style="display:none"></div><div class="note-s"><p>'+note+'</p>'+GSV_FC_NOTE+'</div>';
+}
+/* The days-of-cover footnote. Every country on this page is now on THIS MONTH's typical use
+   rather than a yearly average, because gas demand is strongly seasonal and a yearly average
+   flatters every winter figure. The two sides get there differently and the note says so: GB from
+   its own daily NTS demand (the UK leaves Eurostat's monthly series after 2020), the others from
+   GIE's annual consumption scaled by Eurostat's monthly profile. Only the SHAPE comes from
+   Eurostat — the level stays GIE's — so the two sources' different definitions cancel. */
+/* Why this box and the table disagree. This one is storage PLUS LNG at TODAY's demand; the table
+   is storage alone at the month's average, which is the basis that compares with GIE's countries.
+   Both are right and the gap between them is itself information — how far today sits from the
+   month's norm. The ratio of the two storage-day figures is the ratio of the two demands, so no
+   unit constant is needed here. */
+/* What the days-of-gas box is actually dividing by. "forecast" is the gas day's total demand
+   (PUBOB623) and is what the old label claimed; "rate" is National Gas's instantaneous flow,
+   which is a rate and not a day's demand, so it is named as such rather than passed off as one.
+   The forecast is published D+1 from about 13:10, so from the afternoon it is tomorrow's. */
+/* A range where National Gas publishes one, a point where it does not. `lo` is the COLD end —
+   more demand, fewer days — so it is printed first. A band narrower than the last digit shown
+   would print as "3.9-3.9", so it collapses to the point figure instead. */
+function gsvRng(mid, lo, hi, dp){
+  const p=(dp==null?1:dp);
+  if(lo!=null&&hi!=null&&(hi-lo)>=Math.pow(10,-p))
+    return Number(lo).toFixed(p)+"\u2013"+Number(hi).toFixed(p);
+  return mid==null?"\u2014":Number(mid).toFixed(p);
+}
+function gsvEmpty(iso){
+  if(!iso) return "";
+  const d=new Date(iso+"T00:00:00Z");
+  return isNaN(d)?"":d.toLocaleDateString("en-GB",{day:"numeric",month:"short",timeZone:"UTC"});
+}
+/* GB's days-left figure wherever it appears: the run-down when the monthly history supports
+   one, else the flat month. The table row and the KPI must not disagree (Andy, 29 Nov: "the
+   days left figures here do not match"), so both read it from here. */
+function gsvGbDays(uk){
+  const rd=uk&&uk.rundown;
+  return (rd&&rd.days!=null)?rd.days:(uk?uk.avg_use_days:null);
+}
+function gsvCoverLabel(dg){
+  if(!dg) return "Days of cover";
+  if(dg.method==="rundown")
+    return dg.forecast_span ? "Days of cover on the published demand forecast"
+                            : "Days of cover on seasonal demand";
+  return dg.basis==="forecast"
+    ? "Days of gas at "+(dg.when?dg.when+"\u2019s":"the")+" forecast demand"
+    : "Days of gas at the current flow rate";
+}
+function gsvCoverShort(dg){
+  if(!dg) return "Days of cover";
+  if(dg.method==="rundown") return "Days of cover ("+(dg.forecast_span?"forecast":"seasonal")+")";
+  return dg.basis==="forecast" ? "Days of gas at the forecast" : "Days of gas at the current rate";
+}
+function gsvCoverBasis(dg){
+  if(!dg) return "";
+  if(dg.method==="rundown"){
+    const out=[];
+    if(dg.forecast_span) out.push("National Gas\u2019s forecast, "+dg.forecast_span+
+                                  " day"+(dg.forecast_span===1?"":"s")+" ahead");
+    if(dg.forecast_span&&dg.storage_days!=null&&dg.storage_days>dg.forecast_span)
+      out.push("then the seasonal curve");
+    if(!out.length) out.push("the seasonal curve from monthly NTS demand");
+    return out.join(", ");
+  }
+  return dg.basis==="forecast"
+    ? gsvF1(dg.demand_mcm_d)+" mcm forecast"+(dg.when?" for "+dg.when:"")
+    : gsvF1(dg.demand_mcm_d)+" mcm/d, the rate right now \u2014 not a day\u2019s total";
+}
+/* What the figure rests on. On the run-down there is no single "demand" to divide by any more,
+   so the note says where the stock empties, what the one-day divisor would have claimed, and
+   where the range comes from. */
+function gsvCoverNote(dg, uk){
+  if(!dg) return "";
+  if(dg.method!=="rundown") return gsvTodayVsMonth(dg, uk);
+  const out=[];
+  if(dg.total_empty_day) out.push("empty "+gsvEmpty(dg.total_empty_day));
+  if(dg.basis==="forecast"&&dg.demand_mcm_d!=null)
+    out.push(gsvF1(dg.demand_mcm_d)+" mcm forecast "+(dg.when||"that day"));
+  if(dg.total_days_flat!=null&&dg.total_days!=null&&Math.abs(dg.total_days_flat-dg.total_days)>=0.15)
+    out.push("that one day as the divisor would read "+Number(dg.total_days_flat).toFixed(1)+" d");
+  if(dg.ci_mcm) out.push("\u00b1"+gsvF1(dg.ci_mcm)+" mcm forecast interval");
+  return out.length?". "+out.join(" \u00b7 "):"";
+}
+function gsvTodayVsMonth(dg, uk){
+  // only against a daily total: comparing an instantaneous rate with a month of daily means
+  // would be the very error this build is fixing
+  if(!dg||dg.basis!=="forecast"||!uk||uk.avg_use_days==null||!uk.avg_use_month||!(dg.storage_days>0)) return "";
+  const r=uk.avg_use_days/dg.storage_days-1, p=Math.abs(Math.round(100*r));
+  const rel = p<3 ? "about "+uk.avg_use_month+"\u2019s average daily demand"
+                  : p+"\u2009% "+(r>=0?"above":"below")+" "+uk.avg_use_month+"\u2019s average daily demand";
+  return ". That is "+rel+", at which storage alone is "+uk.avg_use_days.toFixed(1)+" d \u2014 the figure in the table below";
+}
+function gsvDaysBasis(uk, eu){
+  const se=eu&&eu.seasonal, gbM=uk&&uk.avg_use_month, out=[];
+  const seasonal=!!(se&&se.countries);
+  if(seasonal||gbM) out.push("Days are a <b>run-down</b>, not a division: the stock is spent day by day at each day\u2019s own typical demand, so cover that reaches into December and January is spent at December and January rates. Dividing by one month\u2019s rate was out by up to a fifth either way \u2014 it overstates from June to December and understates from January to May. The monthly means are smoothed into a continuous daily curve so the figure does not jump on the 1st, anchored so each month still integrates to its published total.");
+  const rd=uk&&uk.rundown;
+  if(uk&&gsvGbDays(uk)!=null){
+    const cmp=(uk.avg_use_days_yr!=null&&gbM)
+      ? " \u2014 on a flat 12-month average it would read "+uk.avg_use_days_yr.toFixed(1)+" days" : "";
+    out.push("GB*: National Gas stock (Rough paused) run down on "+
+             ((rd&&rd.forecast_span)?"National Gas\u2019s published NTS demand forecast ("+rd.forecast_span+
+              " day"+(rd.forecast_span===1?"":"s")+" ahead, freshest vintage for each day)"
+                                    :"NTS demand from the daily history held")+
+             ", which includes exports to Ireland and the continent"+cmp+".");
+    if(rd&&rd.forecast_span&&rd.ci_est)
+      out.push("The range is National Gas’s own forecast confidence interval, applied to every forecast day together because a cold spell carries them all the same way; no interval is published at one day ahead, so those days borrow the nearest lead time that has one.");
+    if(rd&&rd.months_held!=null&&rd.months_held<12)
+      out.push("Only "+rd.months_held+" of the twelve calendar months have enough GB history yet, so the seasonal part of the GB curve is incomplete.");
+  }
+  if(seasonal)
+    out.push("The others: GIE stock run down on their annual consumption scaled month by month by Eurostat\u2019s "+
+             "seasonal profile"+(se.from&&se.to?" (complete years "+se.from+"\u2013"+se.to+")":"")+
+             ". Only the seasonal shape comes from Eurostat; the level stays GIE\u2019s. No multi-day demand forecast is published for them, so unlike GB they are on climatology from day one.");
+  else if(se&&se.error)
+    out.push("The others are still on GIE\u2019s <b>annual</b> average use \u2014 Eurostat\u2019s monthly profile is unavailable ("+se.error+").");
+  return out.join(" ");
 }
 // GIE key window (saved as "GIE" in powercut_keys.json with the electricity operator keys)
 function gskIsOpen(){ const m=$("#gskModal"); return !!(m&&m.classList.contains("open")); }
@@ -9284,17 +9436,25 @@ function eaRainCard(r, near){
   const stale=late||unknown;
   let rate=(r.mm_h!=null?r.mm_h:r.mm);
   if(unknown) rate=null;                // too old to say anything about now -> "—"
+  // A reading the server rejected as impossible says nothing about now either, so it
+  // takes the same path: "—", not 0. The raw figure stays in the tooltip.
+  if(r.suspect) rate=null;
   // border/tint hold the highest band of the last 2h (server-tracked), so a gauge
   // that has stopped still shows recent activity; the value stays the current rate.
   const peak=(r.mm_h_max2h!=null?Math.max(r.mm_h_max2h,rate||0):(rate||0));
   const cardTitle=((r.dt?'last reported '+hhmm(r.dt)+' ('+agePlain(r.dt)+')':'no reading time')
+                   +(r.suspect?' · reading rejected as impossible'+
+                      (r.mm_raw!=null?' ('+r.mm_raw+' mm in '+perMin+' min)':'')+
+                      ' — not counted as rain or as dry':'')
                    +(rawTip?' · '+rawTip:'')
                    +(unknown?' · no current reading (over 75 min old)':(late?' · late — EA publishes readings in delayed batches':''))
                   ).replace(/"/g,'&quot;');
   // no report for over 3 h (or no reading time at all): dim the name — still shown
   const gone=(ageMs==null || ageMs>GAUGE_GONE_MS);
   const mute=gaugeMuteOf(r.ref);
-  const nm='<div class="rn-hdr"><span class="rn-dot'+(mute?' '+mute:'')+'" title="'+gaugeMuteLabel(mute)+'"></span>'+
+  const dotCls=r.suspect?'suspect':(mute||'');
+  const dotTtl=r.suspect?'suspect reading — rejected as impossible':gaugeMuteLabel(mute);
+  const nm='<div class="rn-hdr"><span class="rn-dot'+(dotCls?' '+dotCls:'')+'" title="'+dotTtl+'"></span>'+
     '<span class="rn-nm'+(gone?' rn-gone':'')+'" title="'+loc.replace(/"/g,'&quot;')+(gone?' · no report for over 3 h':'')+'">'+loc+'</span></div>';
   const cls=eaRainBand(rate)+' '+rnbBand(peak)+(near?' rn-here':'')+(r.ref===eaSelRef?' sel':'')+(stale?' rn-stale':'');
   return '<div class="rn '+cls+'" data-rainref="'+(r.ref||'')+'" data-rainloc="'+loc.replace(/"/g,'')+'" title="'+cardTitle+'">'+nm+
@@ -11067,11 +11227,15 @@ async function eaLoadRain(ref, loc){
     for(const k in d.series){ if(!series || d.series[k].length>series.length) series=d.series[k]; }
     if(!series || !series.length){ host.innerHTML='<div class="ea-detail-empty">No history.</div>'; return; }
     const _t24=Date.now()-86400000;
-    const total24=series.reduce((a,p)=>a+((Date.parse(p.t)>=_t24)?(p.v||0):0),0);  // last 24h by time
+    // a rejected reading is not counted as rain and not counted as dry either
+    const total24=series.reduce((a,p)=>a+((Date.parse(p.t)>=_t24&&p.v!=null)?(p.v||0):0),0);
+    const nRej=series.filter(p=>p.suspect&&Date.parse(p.t)>=_t24).length;
     host.innerHTML='<div class="ea-detail-card"><h3>'+
       '<button class="ea-clearsel" data-act="clearsel" title="Clear selection">✕</button>'+
       loc+' <span class="ea-badge">rain</span></h3>'+
-      '<div class="meta">15-min rainfall · last 24h total '+total24.toFixed(1)+' mm'+gaugeMuteSegHtml(ref)+'</div>'+
+      '<div class="meta">15-min rainfall · last 24h total '+total24.toFixed(1)+' mm'+
+        (nRej?' · <span class="rn-rej">'+nRej+' reading'+(nRej===1?'':'s')+' rejected as impossible</span>':'')+
+        gaugeMuteSegHtml(ref)+'</div>'+
       '<canvas id="eaRainChart"></canvas></div>';
     eaDrawRain(series);
     eaWireClearSel();
@@ -11085,12 +11249,15 @@ function eaDrawRain(series){
   // has arrived (a gap shows as empty bars to the right, not a frozen last bar).
   const now=Date.now(), SLOT=900000;          // 15-min cadence
   const x0=now-96*SLOT, x1=now;
-  const pts=series.filter(p=>{const t=Date.parse(p.t); return !isNaN(t)&&t>=x0-SLOT&&t<=x1;});
+  // A rejected reading (server: EA_RAIN_MAX_MMH) carries v=null and is NOT drawn —
+  // it is not a bar of zero, which would claim the gauge measured no rain.
+  const pts=series.filter(p=>{const t=Date.parse(p.t);
+    return !isNaN(t)&&t>=x0-SLOT&&t<=x1&&p.v!=null&&isFinite(p.v);});
   const dpr=devicePixelRatio||1, W=c.clientWidth||360, H=170;
   c.width=W*dpr;c.height=H*dpr;c.style.height=H+"px";
   const g=c.getContext("2d"); g.scale(dpr,dpr);
   const padL=42,padR=10,padT=12,padB=30;
-  const ymax=Math.max(...pts.map(p=>p.v||0),0.5)*1.15;
+  const ymax=(pts.length?Math.max(...pts.map(p=>p.v||0),0.5):0.5)*1.15;
   const plotW=W-padL-padR, plotH=H-padT-padB;
   const X=t=>padL+plotW*(t-x0)/(x1-x0);
   const Y=v=>padT+plotH*(1-v/ymax);
@@ -11098,11 +11265,11 @@ function eaDrawRain(series){
   g.clearRect(0,0,W,H);
   // y grid + mm labels
   g.font="10px "+cssv("--mono"); g.textAlign="right"; g.textBaseline="middle";
-  const step=ymax<=1?0.25:ymax<=3?0.5:1;
-  for(let v=0; v<=ymax; v+=step){
+  const step=axStep(ymax,4);
+  axTicks(ymax,4).forEach(v=>{
     const y=Y(v); g.strokeStyle="rgba(90,110,140,.13)"; g.beginPath(); g.moveTo(padL,y); g.lineTo(W-padR,y); g.stroke();
-    g.fillStyle="#7c8aa0"; g.fillText(v.toFixed(step<1?2:0),padL-5,y);
-  }
+    g.fillStyle="#7c8aa0"; g.fillText(v.toFixed(axDec(step)),padL-5,y);
+  });
   // bars coloured by intensity, positioned by TIME (missing intervals = no bar)
   const bandCol=mm=> mm<=0?"rgba(120,140,170,.25)":mm<0.5?"#5b8def":mm<1.25?cssv("--accent"):mm<2.5?"#f5934a":cssv("--crit");
   pts.forEach(p=>{
@@ -11219,6 +11386,8 @@ const Alarm = (function(){
             desc:"A short pip plus the on-screen banner when the composite grid-risk level rises (low inertia / high CGRI) or a sudden infeed loss is detected. Pips and banner only — no escalating tones."},
     powercuts:{name:"Storm & power cuts", tier:"crit", on:false,
             desc:"Escalating tones + speech for UNPLANNED UK & Ireland power cuts. Combines, in one alert: a 'climbing' warning when new cuts/hr crosses the flash threshold, milestone alerts as customers off pass 20k / 50k / 100k / 500k / 1M (then every 500k, highest reached), where the cuts are concentrated (operator regions), and the cause when known (a storm from correlated METAR gusts, or a supply-side grid infeed loss). Hysteresis, and it keeps monitoring — re-voicing while elevated. Announces an operator's declared major incident (from its feed's own category). Also announces big restorations. Planned works excluded by default — the top-bar switch includes them."},
+    pcmass:{name:"Demand disconnection", tier:"crit", on:true,
+            desc:"Critical alert when the power-cut feeds show the signature of demand being DISCONNECTED rather than failing \u2014 a step in customers off within five minutes, rather than the steady climb a storm gives. Watches the PLANNED figures as well as the total, because an instructed disconnection (an ESEC rota block, or an OC6 instruction at five minutes' notice) is logged by most operators as planned work, so the storm alarm above stays silent right through one. Thresholds halve while NESO has a demand-control or high-risk-of-demand-reduction notice in force. Separately, and without waiting for the feeds, it fires the moment frequency reaches 48.8 Hz \u2014 the level at which automatic low-frequency demand disconnection operates with no instruction and no notice (on 9 Aug 2019 that shed 1,152,878 customers in seconds, while the DNO feeds take 5\u201315 minutes to show anything). Says what the verdict rests on, and says so when an operator is not fully reporting."},
     pcnear:{name:"Power cut near you", tier:"warn", on:false,
             desc:"Speaks when a power cut starts within your chosen radius of your location (set on the EA page) — an unplanned fault as a warning, planned works as a quieter notice — naming how far away, which direction, customers off and the estimated restoration, and again when it's back on. Muted providers are skipped. Set the radius below."},
     pcwatch:{name:"Monitored postcode areas", tier:"warn", on:true,
@@ -11939,6 +12108,41 @@ const Alarm = (function(){
     }
     return pre + s + pcCausePhrase(cause);
   }
+  // ---- demand disconnection -------------------------------------------------
+  // Deliberately separate from the storm ladder above. A storm is a rising count of
+  // UNPLANNED faults over hours; an instructed disconnection is a STEP, and operators log
+  // it as PLANNED work, so the storm ladder never sees it. Detection is server-side
+  // (powercuts.mass_disconnection); this speaks the verdict and states what it rests on.
+  function evaluateMassDisconnect(mass, esc, degraded){
+    // Frequency at or below the LFDD threshold is its own critical and does NOT wait for
+    // the cut feeds: at that level demand is already being disconnected automatically.
+    const lfdd=!!(esc && esc.lfdd_region);
+    set("pcmass","pcmass-lfdd", lfdd, "crit",
+        "Critical. Frequency at "+((esc&&esc.hz!=null)?Number(esc.hz).toFixed(2):"an unknown value")+
+        " hertz. Automatic low frequency demand disconnection operates at this level. "+
+        "Power cut feeds lag this by five to fifteen minutes.");
+
+    const lvl = mass && mass.level;
+    let spoken="";
+    if(lvl){
+      const nf=v=>Number(v||0).toLocaleString("en-GB");   // local, as elsewhere in this module
+      const bits=[];
+      if(mass.d_planned!=null) bits.push(nf(mass.d_planned)+" planned");
+      if(mass.d_off!=null) bits.push(nf(mass.d_off)+" in total");
+      spoken=(lvl==="alarm"?"Critical. ":"Warning. ")+
+        "Possible demand disconnection. Customers off rose by "+
+        (bits.join(", ")||"an unusual step")+" in "+
+        Math.round((mass.window_s||300)/60)+" minutes"+
+        (mass.demand_control?", with a NESO demand control notice in force":"")+".";
+      if(mass.planned_basis===false)
+        spoken+=" Planned figures are not available yet, so this rests on the total alone.";
+      if(degraded && degraded.during_event && degraded.operators && degraded.operators.length)
+        spoken+=" "+degraded.operators.join(", ")+" not fully reporting, so the figure is incomplete.";
+    }
+    set("pcmass","pcmass-alarm", lvl==="alarm", "crit", spoken);
+    set("pcmass","pcmass-watch", lvl==="watch", "warn", spoken);
+  }
+
   function rebaselinePowerCuts(){ _pcBaselined=false; }   // adopt current state silently (mode toggle)
   function evaluatePowerCuts(pc, wind, risk, inclPlanned){
     const cat=CATS.powercuts;
@@ -12751,7 +12955,7 @@ const Alarm = (function(){
     addEventListener("keydown",e=>{ if(e.key==="Escape") $("#alarmModal").classList.remove("open"); });
   }
 
-  return { wire, evaluate, evaluateFloods, evaluateRivers, evaluateRainfall, evaluateNowcast, evaluateSituational, evaluateSystemRisk, evaluateGas, evaluateGasProbe, evaluatePowerCuts, evaluatePowerCutsNear, evaluatePowerCutsWatch, rebaselinePowerCuts, clearEA,
+  return { wire, evaluate, evaluateFloods, evaluateRivers, evaluateRainfall, evaluateNowcast, evaluateSituational, evaluateSystemRisk, evaluateGas, evaluateGasProbe, evaluatePowerCuts, evaluatePowerCutsNear, evaluatePowerCutsWatch, evaluateMassDisconnect, rebaselinePowerCuts, clearEA,
            rainWatchWanted, riverWatchWanted, nowcastWatchWanted, eaWatchWanted, onWatchChange,
            get armed(){return armed;} };
 })();

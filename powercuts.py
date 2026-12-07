@@ -29,7 +29,7 @@
 #
 # Python 3, stdlib only. No import of the live server.
 #
-# Build 261114.1  (version = YYMMDD.N in UT; bump on every change to this file)
+# Build 261129.1  (version = YYMMDD.N in UT; bump on every change to this file)
 # Change history: CHANGELOG.md
 
 from __future__ import annotations
@@ -84,6 +84,29 @@ ODS = {
 
 FETCH_TIMEOUT = 20
 CACHE_TTL = 120           # per-source cache; feeds move every ~5-15 min, poll politely
+CACHE_TTL_FAST = 45       # per-source cache while escalated (set_escalation)
+# Escalation. In normal running the server samples every POWERCUTS_SAMPLE_S (300 s) and this
+# cache never bites. While demand disconnection is plausible — frequency below the
+# operational floor, a NESO demand-control notice in force, or the mass-disconnection
+# detector tripped — the server samples faster and this TTL drops with it, so a fast sample
+# actually refetches instead of replaying the last one. The server decides; nothing here
+# guesses at it.
+_escalated = False
+
+
+def set_escalation(on):
+    """Tighten (or release) the per-source cache. Returns the new state."""
+    global _escalated
+    _escalated = bool(on)
+    return _escalated
+
+
+def escalated():
+    return _escalated
+
+
+def _cache_ttl():
+    return CACHE_TTL_FAST if _escalated else CACHE_TTL
 STALE_GRACE = 7200        # keep serving a feed's last good reading (incl. an empty 'no
                           # outages' one) for up to 2h after it stops responding, THEN 'down'
 # Frozen-feed detection. A feed can keep answering while its content stops moving (NPg,
@@ -98,7 +121,10 @@ FROZEN_DAY_S = 3 * 3600
 FROZEN_DAY_START, FROZEN_DAY_END = 6, 22   # UTC hours counted as daytime
 FROZEN_MAX_STEP = 1800    # a gap longer than this between checks isn't counted as unchanged
 ODS_PAGE = 100            # OpenDataSoft records page size (max 100)
-ODS_MAX_PAGES = 60        # safety cap (6000 incidents) — GB rarely exceeds a few hundred
+ODS_MAX_PAGES = 200       # safety cap (20,000 incidents). GB rarely exceeds a few hundred,
+                          # but a mass disconnection is exactly when the cap would bite and
+                          # silently truncate. Only the paging fallback uses it; the export
+                          # endpoint (one call) is tried first.
 
 # ESB Networks PowerCheck (Ireland). A public subscription key is embedded in
 # ESB's own web map; it is used here as the default and can be overridden from the settings
@@ -405,7 +431,13 @@ def adapter_enwl(apikey=None):
             "ENWL", "ENWL", _s(r.get("incident_num")),
             lat=gp.get("lat"), lon=gp.get("lon"),
             off=off, predicted=None,
-            planned=False,                     # live_incidents are unplanned faults
+            # ENWL's 'live_incidents' is a fault feed, so these are normally unplanned,
+            # but the dataset only says so where incident_type does. Asserting False on every
+            # row would hide an instructed disconnection logged as planned work, so an
+            # unrecognised type stays None (unknown) rather than claiming unplanned.
+            planned=(True if "planned" in tl else
+                     (False if ("fault" in tl or "unplanned" in tl or "voltage" in tl)
+                      else None)),
             category=typ, voltage=volt,
             status=_s(r.get("incident_status")),
             etr=_s(r.get("estimated_restoration_time")),
@@ -1209,7 +1241,7 @@ def _fetch_operator(dno, keys, now):
         return "no-key", [], None
     with _cache_lock:
         c = _cache.get(dno)
-        if c and not c.get("error") and now - c["ts"] < CACHE_TTL:
+        if c and not c.get("error") and now - c["ts"] < _cache_ttl():
             return "ok", c["incidents"], None
     try:
         # an optional key is used when one is stored (NPg, UKPN: their open OpenDataSoft feeds
@@ -1320,10 +1352,23 @@ def collect(keys=None):
             nat_off += off; nat_pred += pred; nat_inc += len(incs); nat_psr += psr
             all_incidents.extend(incs)
             all_overdue.extend(overdue)
+    # Operators reporting incidents but publishing no customer-off figure at all (SPEN
+    # publishes none anywhere on ODS, ~3.5 m customers). Their incidents are in the counts,
+    # their customers are not, so name them — a national total must never read as complete
+    # when it isn't — and carry the affected postcode-sector count as a magnitude proxy so an
+    # event in their area still registers. Nothing is estimated on their behalf.
+    uncounted = [op["dno"] for op in operators
+                 if op["status"] in ("ok", "stale") and op["incidents"] > 0
+                 and not op["customers_off"]
+                 and not any(i.get("customers_off") is not None
+                             for i in all_incidents if i["dno"] == op["dno"])]
+    sectors = sum((i.get("sectors") or 0) for i in all_incidents)
     national = {
         "customers_off": nat_off, "customers_predicted": nat_pred,
         "incidents": nat_inc, "psr_customers": nat_psr,
         "operators_reporting": reporting, "operators_total": len(OPERATOR_ORDER),
+        "uncounted_operators": uncounted or None,
+        "sectors_affected": sectors or None,
     }
     held = _mark_unconfirmed(all_incidents, _load_last_ids())
     if held:
@@ -1464,6 +1509,14 @@ def log_sample(snapshot):
         un_new = len(_un_ids - _prev_all)
         un_off = sum((i["customers_off"] or 0) for i in snapshot["incidents"]
                      if not i.get("planned") and not i.get("unconfirmed"))
+        # PLANNED-only figures. A deliberate disconnection — an ESEC rota block or an OC6
+        # instruction — is logged by most operators as planned work (SSEN types it PSI, NPg
+        # "Planned Work on System"), so the unplanned figures above stay flat right through
+        # one. These are what mass_disconnection() watches.
+        _pl_ids = set(i["id"] for i in snapshot["incidents"] if i.get("id") and i.get("planned"))
+        pl_new = len(_pl_ids - _prev_all)
+        pl_off = sum((i["customers_off"] or 0) for i in snapshot["incidents"]
+                     if i.get("planned") and not i.get("unconfirmed"))
         row = {
             "ts": now, "iso": snapshot["generated_iso"],
             "national": {
@@ -1474,6 +1527,8 @@ def log_sample(snapshot):
                 "cleared": sum(o["cleared"] for o in per_op.values()),
                 "un_new": un_new,          # new UNPLANNED incidents this sample
                 "un_off": un_off,          # customers off in UNPLANNED incidents
+                "pl_new": pl_new,          # new PLANNED incidents this sample
+                "pl_off": pl_off,          # customers off in PLANNED incidents
                 # held back this sample as an operator's first estimate (see CONFIRM_MIN_OFF)
                 **({"off_raw": snapshot["national"]["customers_off_raw"],
                     "unconfirmed": snapshot["national"]["customers_unconfirmed"]}
@@ -1595,11 +1650,112 @@ def compute_stats(snapshot, now=None):
         return None
 
 
-def snapshot(keys=None, log=True, history_hours=24):
+# ───────────────────────── mass-disconnection detector ──────────────────────
+# Load shedding does not look like a storm. A storm is a rising count of UNPLANNED faults
+# over hours; an instructed disconnection is a STEP, and most operators log it as PLANNED
+# work — so the unplanned figures the storm alarm watches stay flat right through one.
+#
+# Three things are watched across MASS_WINDOW_S: the step in planned customers off, the step
+# in total customers off, and the step in active incidents. A planned step of this size has
+# no innocent explanation at national scale, so that threshold is deliberately low.
+#
+# Thresholds halve while NESO has a demand-control or high-risk notice in force. The notice
+# alone is not proof and a step alone is not proof, but together they are about as
+# unambiguous as this data gets.
+#
+# Resolution limit, stated plainly: the server samples every POWERCUTS_SAMPLE_S (300 s
+# normally, 60 s while escalated) and the DNO feeds themselves move every 5-15 min, so in
+# normal running a 5-minute window is ONE sample step. This cannot be quicker than the feeds
+# it reads. 'samples' says how many rows the verdict actually rests on, and 'planned_basis'
+# says whether the planned step was available at all (rows written before build 261129.1
+# carry no pl_off).
+MASS_WINDOW_S = 300        # look-back window (s)
+MASS_PLANNED_STEP = 10000  # planned customers off added within the window -> alarm
+MASS_TOTAL_STEP = 75000    # total customers off added within the window -> alarm
+MASS_INCIDENT_STEP = 150   # active incidents added within the window -> contributes
+MASS_DC_FACTOR = 0.5       # thresholds scaled by this while a NESO notice is in force
+
+
+def mass_disconnection(rows, now=None, demand_control=False, hz=None):
+    """Verdict on whether demand is being disconnected rather than failing.
+
+    `rows` is a history tail (see history_tail). `demand_control` is True when NESO has a
+    DEMAND_CONTROL or HRDR notice in force; `hz` is the latest system frequency, carried
+    through for context only — it is never used to infer a disconnection, since the
+    frequency alarm has its own ladder. Returns a dict (level: None|'watch'|'alarm') or
+    None. Never raises."""
+    try:
+        now = now or time.time()
+        win = [r for r in (rows or []) if 0 <= (now - r.get("ts", 0)) <= MASS_WINDOW_S]
+        if len(win) < 2:
+            return {"level": None, "samples": len(win), "window_s": MASS_WINDOW_S,
+                    "reason": "not enough samples in the window yet"}
+        win.sort(key=lambda r: r.get("ts", 0))
+        a, b = win[0], win[-1]
+        na, nb = (a.get("national") or {}), (b.get("national") or {})
+
+        def step(k):
+            x, y = na.get(k), nb.get(k)
+            return None if (x is None or y is None) else y - x
+
+        d_off, d_pl, d_inc = step("off"), step("pl_off"), step("active")
+        k = MASS_DC_FACTOR if demand_control else 1.0
+        t_pl, t_off = MASS_PLANNED_STEP * k, MASS_TOTAL_STEP * k
+        mins = MASS_WINDOW_S // 60
+        hit, near = [], []
+        if d_pl is not None and d_pl >= t_pl:
+            hit.append(f"planned customers off +{d_pl:,} in {mins} min")
+        if d_off is not None and d_off >= t_off:
+            hit.append(f"customers off +{d_off:,} in {mins} min")
+        if not hit:
+            if d_pl is not None and d_pl >= t_pl / 2:
+                near.append(f"planned customers off +{d_pl:,}")
+            if d_off is not None and d_off >= t_off / 2:
+                near.append(f"customers off +{d_off:,}")
+        if d_inc is not None and d_inc >= MASS_INCIDENT_STEP:
+            (hit if hit else near).append(f"active incidents +{d_inc:,}")
+        return {
+            "level": "alarm" if hit else ("watch" if near else None),
+            "d_off": d_off, "d_planned": d_pl, "d_incidents": d_inc,
+            "window_s": MASS_WINDOW_S,
+            "span_s": int(round((b.get("ts") or 0) - (a.get("ts") or 0))),
+            "samples": len(win),
+            "demand_control": bool(demand_control),
+            "hz": hz,
+            "thresholds": {"planned": t_pl, "total": t_off,
+                           "incidents": MASS_INCIDENT_STEP},
+            "planned_basis": d_pl is not None,
+            "reason": "; ".join(hit or near) or None,
+        }
+    except Exception:
+        return None
+
+
+def _degraded(snap):
+    """Operators not fully reporting right now. STALE_GRACE keeps serving a feed's last good
+    reading for two hours, which is right in normal running and wrong in the middle of an
+    event — so name them, and mark it when the mass detector is live, so the page can say the
+    national figure is incomplete instead of quietly under-reading. Never raises."""
+    try:
+        bad = [o["dno"] for o in (snap.get("operators") or [])
+               if o.get("status") in ("stale", "error", "no-key", "no-feed")]
+        if not bad:
+            return None
+        live = ((snap.get("mass") or {}).get("level")) in ("watch", "alarm")
+        return {"operators": bad, "during_event": bool(live)}
+    except Exception:
+        return None
+
+
+def snapshot(keys=None, log=True, history_hours=24, demand_control=False, hz=None):
     """One call for the /api/powercuts endpoint: collect live, log a history sample, and
-    attach the recent history tail."""
+    attach the recent history tail, the mass-disconnection verdict and, when a feed is not
+    reporting, a flag saying the national figure is incomplete."""
     snap = collect(keys)
     if log:
         log_sample(snap)
     snap["history"] = history_tail(history_hours, now=snap["generated"])
+    snap["mass"] = mass_disconnection(snap["history"], now=snap["generated"],
+                                      demand_control=demand_control, hz=hz)
+    snap["degraded"] = _degraded(snap)
     return snap

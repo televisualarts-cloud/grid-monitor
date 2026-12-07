@@ -1,6 +1,6 @@
 # gas_probe.py — read-only gas supply/margin DIAGNOSTIC probe for GB Energy Monitor
 #
-# Build 261111.1  (version = YYMMDD.N in UT; bump on every change to this file)
+# Build 261129.1  (version = YYMMDD.N in UT; bump on every change to this file)
 # Change history: CHANGELOG.md
 #
 # Mirrors rain_probe.py: each cycle it evaluates the gas signals we have and LOGS the
@@ -49,6 +49,35 @@ PUB = {
     "storage_stock": "PUBOBJ330",    # Storage, Daily Aggregated Stock level, D+1 (kWh)
     "sap":          "PUBOB47",       # System Average Price (p/kWh), daily
 }
+# ───────────────────── forward demand curve (forecast vintages) ─────────────────────
+# National Gas publishes the NTS demand forecast as a set of VINTAGES, one per lead time:
+# PUBOB690 is the forecast issued one day before the gas day, PUBOBJ2342 the one issued seven
+# days before. Each vintage therefore reaches a different distance into the future — D-7 carries
+# rows eight gas days out, D-1 only two — so the freshest vintage covering a given gas day is the
+# best forecast published for it, and taken together they give a SEVEN-DAY FORWARD CURVE.
+#
+# Days of cover needs that curve. Dividing stock by one day's demand assumes every remaining day
+# is like that one, which for GB's three days of storage is three days of whatever tomorrow's
+# weather happens to be (Andy, 29 Nov). PUBOB623 is the within-day forecast and so the freshest
+# source for the current gas day and often for the next; it is listed first and wins on merit.
+#
+# Confidence intervals are published per LEAD TIME, not per day — every row of PUBOB37 carries
+# the same value, about 9.2-9.5 mcm (3.3 % of demand) across D-2 to D-5. No interval is published
+# at D-1, and D-6/D-7 are frequently empty, so a day without one borrows the nearest lead that
+# has one and is marked `ci_est`. The intervals barely vary with lead time, so that borrowing
+# changes the band by about 2 %.
+DEMAND_VINTAGE = (          # (nominal lead days, forecast id, confidence-interval id or None)
+    (0, "PUBOB623", None),            # "Demand Forecast, NTS" — within-day, freshest of all
+    (1, "PUBOB690", None),            # no interval is published at D-1
+    (2, "PUBOB36", "PUBOB37"),
+    (3, "PUBOB39", "PUBOB40"),
+    (4, "PUBOB42", "PUBOB43"),
+    (5, "PUBOB45", "PUBOB46"),
+    (6, "PUBOBJ2341", "PUBOBJ111256"),
+    (7, "PUBOBJ2342", "PUBOBJ111257"),
+)
+CURVE_DAYS = 7                # gas days ahead of the current one to carry
+
 # Daily deliverability (kWh/d) of each LNG terminal and storage site — the LNG and storage
 # parts of Expected Available Supply (EAC), the quantity a real Margins Notice compares
 # forecast demand against. Verified against the live API 2026-10-25 (storage total matched
@@ -273,6 +302,10 @@ def fetch_latest(ids=None, timeout=FETCH_TIMEOUT, now=None):
     except Exception:
         out["_sap_hist"] = {}
     try:
+        out["_demand_curve"] = {"value": fetch_demand_curve(gd, timeout)}
+    except Exception:
+        out["_demand_curve"] = {}
+    try:
         nss, lp_live = fetch_nss(timeout)
         out["_nss"] = {"value": nss}
         # PUBOBJ486 is a D+1 publication (yesterday's hours), so the rate guard was fed
@@ -301,6 +334,62 @@ def fetch_sap_history(gd, timeout=FETCH_TIMEOUT):
             if v is not None and v > 0 and day:
                 rows.append((day, v))
     return sorted(dict(rows).items())
+
+
+def fetch_demand_curve(gd, timeout=FETCH_TIMEOUT):
+    """[{day, mcm, lead, src, vintage, ci, ci_lead, ci_est}] for the current gas day and the
+    CURVE_DAYS after it, oldest first, in mcm per gas day.
+
+    One row per gas day, taking the freshest vintage that covers it (DEMAND_VINTAGE is in
+    freshest-first order, so the first hit wins). `lead` is how many days ahead the day itself
+    is — 0 for the current gas day — which is not the same as the `vintage` of the publication
+    that supplied it. A day no vintage covers is left out rather than filled in, so the caller
+    can see where the published forecast stops and say so.
+
+    Raises on a network or HTTP error, like the other fetchers; never invents data.
+    """
+    ids = [v[1] for v in DEMAND_VINTAGE] + [v[2] for v in DEMAND_VINTAGE if v[2]]
+    body = json.dumps({
+        "fromDate": gd.isoformat(),
+        "toDate": (gd + datetime.timedelta(days=CURVE_DAYS)).isoformat(),
+        "publicationIds": ids,
+        "latestValue": "Y",
+    }).encode()
+    req = urllib.request.Request(GAS_GASDAY_URL, data=body, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read())
+    by_pid = {}
+    for block in (data or []):
+        pid = block.get("publicationId")
+        for row in block.get("publications") or []:
+            day = str(row.get("applicableFor") or "")[:10]
+            v = _to_float(row.get("value"))
+            if pid and day and v is not None:
+                by_pid.setdefault(pid, {})[day] = v
+    # one interval per lead time, not per day: collapse each publication to a single number
+    ci = {}
+    for lead, _fid, cid in DEMAND_VINTAGE:
+        vals = [v for v in (by_pid.get(cid) or {}).values() if v > 0] if cid else []
+        if vals:
+            ci[lead] = sum(vals) / len(vals)
+    out = []
+    for ahead in range(0, CURVE_DAYS + 1):
+        day = (gd + datetime.timedelta(days=ahead)).isoformat()
+        hit = None
+        for lead, fid, _cid in DEMAND_VINTAGE:
+            v = (by_pid.get(fid) or {}).get(day)
+            if v is not None and v > 0:
+                hit = (lead, fid, v)
+                break
+        if hit is None:
+            continue
+        vintage, fid, v = hit
+        cl = ahead if ahead in ci else (min(ci, key=lambda k: abs(k - ahead)) if ci else None)
+        out.append({"day": day, "mcm": round(v, 1), "lead": ahead,
+                    "src": fid, "vintage": vintage,
+                    "ci": round(ci[cl], 2) if cl is not None else None,
+                    "ci_lead": cl, "ci_est": cl is not None and cl != ahead})
+    return out
 
 
 def fetch_nss(timeout=FETCH_TIMEOUT):
@@ -628,6 +717,7 @@ def run_probe(state: GasState, *, now=None, blocks=None, sampler=fetch_latest):
         "gas_day": (blocks.get("_gas_day") or {}).get("value"),
         "demand_fc": _fval(blocks, "demand_fc"),
         "demand_fc_for": (blocks.get(PUB["demand_fc"]) or {}).get("applicableFor"),
+        "demand_curve": (blocks.get("_demand_curve") or {}).get("value") or [],
         "eac": _eac(blocks)[0], "eac_parts": _eac(blocks)[1],
         "mn_ratio": (round(_fval(blocks, "demand_fc") / _eac(blocks)[0], 3)
                      if (_fval(blocks, "demand_fc") and _eac(blocks)[0]) else None),

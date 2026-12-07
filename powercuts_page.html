@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- UK & Ireland Power Cuts page — build 261125.1  (version = YYMMDD.N in UT; bump on every change to this file). Change history: CHANGELOG.md -->
+<!-- UK & Ireland Power Cuts page — build 261207.1  (version = YYMMDD.N in UT; bump on every change to this file). Change history: CHANGELOG.md -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1802,6 +1802,25 @@ function nfmt(v){ var a=Math.abs(v);
   if(a>=1000) return (v/1000).toFixed(a<10000?1:0).replace(/\.0$/,'')+"k";
   if(a>0 && a<10) return (Math.round(v*10)/10).toString();
   return ""+Math.round(v); }
+/* Axis ticks that cannot run away: a 1-2-5 step off the decade of max/want, and a
+   loop hard-capped at AX_MAX_LINES. A step picked from a fixed ladder with a top
+   rung lets the gridline count grow with the data without limit — on 7 Dec 2026 a
+   corrupt EA rain reading (19,992,130 mm in 15 minutes) asked the dashboard's rain
+   plot for about 23 million gridlines and locked the page (Andy, 7 Dec). Same shape
+   here, so the same guard. */
+var AX_MAX_LINES = 64;
+function axStep(max, want){
+  const m = Math.abs(+max) || 0, k = want || 5;
+  if(!(m > 0) || !isFinite(m)) return 1;
+  const raw = m / k, p = Math.pow(10, Math.floor(Math.log10(raw))), r = raw / p;
+  return (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * p;
+}
+function axTicks(max, want, inclusive){
+  const m = +max, st = axStep(m, want), out = [];
+  if(!isFinite(m) || !(st > 0)) return [0];
+  for(let v = 0, i = 0; (inclusive === false ? v < m : v <= m) && i < AX_MAX_LINES; v += st, i++) out.push(v);
+  return out.length ? out : [0];
+}
 function niceMax(v){ if(!(v>0)) return 1; var p=Math.pow(10,Math.floor(Math.log10(v)));
   var f=v/p; var nf=f<=1?1:f<=2?2:f<=5?5:10; return nf*p; }
 function fmtUT(ts,span){ var d=new Date(ts*1000);
@@ -2267,10 +2286,10 @@ function drawWcCurve(cv, small){
   x.textBaseline="alphabetic"; x.textAlign="center";
   // ticks are chosen as round numbers in the DISPLAY unit and mapped back onto the
   // knot scale the bins are built on, so switching unit never gives 23s and 46s
-  var gmaxU=guV(gmax), step=(gmaxU>120?40:(gmaxU>60?20:10));
-  for(var gg=0; gg<=gmaxU; gg+=step){ var xx=PXx(gg/GU_K[wcGU]);
+  var gmaxU=guV(gmax);
+  axTicks(gmaxU, 6).forEach(function(gg){ var xx=PXx(gg/GU_K[wcGU]);
     x.strokeStyle="#141d28"; x.beginPath(); x.moveTo(xx,T); x.lineTo(xx,H-B); x.stroke();
-    x.fillStyle="#54637a"; x.fillText(gg, xx, H-B+14); }
+    x.fillStyle="#54637a"; x.fillText(+gg.toFixed(2), xx, H-B+14); });
   // axis title centred below the tick labels (it used to sit on top of the last one)
   x.fillStyle="#7f8fa6"; x.fillText("gust ("+guU()+")", L+(g.w-L-R)/2, H-3); x.textAlign="left";
   // baseline (calm background)

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GB Grid Wall</title>
-<!-- GB Energy Monitor · transmission wall · HTML build 261125.4 -->
+<!-- GB Energy Monitor · transmission wall · HTML build 261207.1 -->
 <style>:root{
   --bg:#05080d; --bg2:#0a0e14; --panel:#0d141e; --panel2:#0a1018;
   --line:#1a2533; --line2:#243346;
@@ -17,7 +17,8 @@ html,body{margin:0;height:100%;background:#000;color:var(--ink);font-family:var(
 #stage{position:absolute;left:0;top:0;transform-origin:0 0;background:var(--bg)}
 html.popup,html.popup body{background:var(--bg)}
 html.popup.narrow,html.popup.narrow body{overflow-x:hidden;overflow-y:auto}
-.slot{position:absolute;overflow:hidden}
+.slot{position:absolute;overflow:hidden;transition:height .12s}
+
 .pn{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:10px;padding:14px 16px;height:100%;display:flex;flex-direction:column;min-height:0}
 .pn h2{font-family:var(--mono);font-size:calc(var(--h2,11px) + 2.67px);letter-spacing:.16em;text-transform:uppercase;color:var(--ink);margin:0 0 10px;font-weight:500;display:flex;align-items:baseline;gap:10px;flex:none}
 .pn h2 .tag{letter-spacing:.06em;text-transform:none;color:var(--warn);border:1px solid rgba(245,185,66,.4);border-radius:4px;padding:0 5px;font-size:calc(var(--h2,11px) * .9)}
@@ -93,8 +94,15 @@ canvas{display:block}
 .tr-b{padding-top:8px}
 .tr-b + .tr-b{border-top:1px solid var(--line);margin-top:8px}
 .tr-b:first-child{padding-top:0}
-.tr-bh{font-family:var(--mono);font-size:var(--nf,10.5px);font-weight:600;letter-spacing:.1em;
-  text-transform:uppercase;margin-bottom:4px}
+.tr-bh{font-family:var(--mono);font-size:var(--bhf,15px);font-weight:700;letter-spacing:.08em;
+  text-transform:uppercase;margin-bottom:4px;display:flex;align-items:baseline;gap:8px}
+.tr-bd{font-family:inherit;font-size:var(--nf,10.5px);font-weight:400;letter-spacing:.02em;
+  text-transform:none;color:var(--ink-dim)}
+/* the ETYS boundary a NESO group sits on, on the bar rows */
+.nm .bl{font-family:var(--mono);font-weight:700;color:var(--ink);opacity:.85;margin-left:5px}
+.bnd-sub{margin:0 0 9px}
+.bnd-sh{font-family:var(--mono);font-size:var(--nf,10.5px);color:var(--ink-dim);
+  letter-spacing:.08em;text-transform:uppercase;margin:0 0 7px}
 /* the day's constraint heat grid: group x half-hour (Andy, 24 Nov) */
 .bndheat{display:grid;grid-template-columns:auto 1fr;gap:3px 8px;align-items:center;margin-bottom:8px}
 .bndheat .bh-g{font-family:var(--mono);font-size:var(--nf,10.5px);color:var(--ink-dim);text-align:right;
@@ -637,6 +645,25 @@ function outText(e) {                              // one REMIT report in words
 const esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 const RM = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const CSSV = {}; const css = n => CSSV[n] || (CSSV[n] = getComputedStyle(document.documentElement).getPropertyValue(n).trim());
+/* Axis ticks that cannot run away: a 1-2-5 step off the decade of max/want, and a
+   loop hard-capped at AX_MAX_LINES. A step picked from a fixed ladder with a top
+   rung lets the gridline count grow with the data without limit — on 7 Dec 2026 a
+   corrupt EA rain reading (19,992,130 mm in 15 minutes) asked the dashboard's rain
+   plot for about 23 million gridlines and locked the page (Andy, 7 Dec). Same shape
+   here, so the same guard. */
+const AX_MAX_LINES = 64;
+function axStep(max, want){
+  const m = Math.abs(+max) || 0, k = want || 5;
+  if(!(m > 0) || !isFinite(m)) return 1;
+  const raw = m / k, p = Math.pow(10, Math.floor(Math.log10(raw))), r = raw / p;
+  return (r <= 1 ? 1 : r <= 2 ? 2 : r <= 5 ? 5 : 10) * p;
+}
+function axTicks(max, want, inclusive){
+  const m = +max, st = axStep(m, want), out = [];
+  if(!isFinite(m) || !(st > 0)) return [0];
+  for(let v = 0, i = 0; (inclusive === false ? v < m : v <= m) && i < AX_MAX_LINES; v += st, i++) out.push(v);
+  return out.length ? out : [0];
+}
 const UKT = d => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/London" });
 const RAMP_MW = 50, RAMP_PCT = 10;              // same thresholds as the dashboard's generator ramps
 const rampFlag = (a, b) => { if (a == null || b == null) return 0; const d = b - a; if (Math.abs(d) < RAMP_MW) return 0; if (100 * Math.abs(d) / Math.max(Math.abs(a), Math.abs(b), 1) < RAMP_PCT) return 0; return d > 0 ? 1 : -1; };
@@ -653,7 +680,31 @@ const ICMETA = {
   INTNSL: ["North Sea Link", "Norway", [1, -0.6]], INTIRL: ["Moyle", "N. Ireland", [-1, 0.1]], INTEW: ["East–West", "Ireland", [-1, 0]],
   INTGRNL: ["Greenlink", "Ireland", [-1, 0.2]]
 };
-const BND_DESC = { SCOTEX: "Scottish export" };
+/* What each NESO constraint group is, in plain words. Locations are read off NESO's own
+   Scotland and Master network diagrams (Oct 2026); the B-numbers are NESO's own, from the
+   Year Ahead Constraint Limits page. Acronym expansions are NOT given where no source states
+   one — NKIL in particular has no published expansion, so the entry says where the cut runs
+   rather than guessing at the letters (Andy, 28 Nov: "I expect for the interests of honesty
+   that we know what the data represents"). */
+const BND_DESC = {
+  SCOTEX:   "Scotland \u2192 England, at Harker/Gretna",
+  NKILGRMO: "Central Belt cut, west arm running north to Killin",
+  SSE_GRMO: "Central Belt cut, Windyhill\u2013Easterhouse\u2013Grangemouth",
+  SSE_SP2:  "SSEN \u2192 SP Transmission, at Errochty/Westfield",
+  SSEN_S:   "north\u2192south within SSEN, Fort Augustus/Alyth",
+  SSHARN3:  "upper North England \u2192 Midlands",
+  FLOWSTH:  "Midlands \u2192 South",
+  SEIMPPR23:"London and the South East",
+  DRESHEX1: "Drax and the Humber",
+  HARSPNBLY:"Harker\u2013Spennymoor\u2013Blyth, northern England",
+  ESTEX:    "Thames estuary export",
+  GALLEX:   "Galloway hydro group (not published since Jun 2026)",
+};
+/* NESO group -> the ETYS boundary it sits on, for the label on the bar rows. From NESO's Year
+   Ahead Constraint Limits page, which names both. Groups with no ETYS equivalent published
+   (FLOWSTH, the estuary and south-coast groups, GM_SNOW5A) get no label rather than a guess. */
+const BND_B = { SCOTEX: "B6", SSE_SP2: "B4", NKILGRMO: "B5", SSE_GRMO: "B5",
+                SSEN_S: "B2", SSHARN3: "B7", SEIMPPR23: "LE1", ESTEX: "B15" };
 
 /* ---------------- state ---------------- */
 let NET = null, N = [], L = [], HV = [], LAND = [], MAIN = [], IDX = null;
@@ -870,7 +921,13 @@ function measNodes() {
    otherwise its present capability in ETYS 2025 (planning figures; NESO's limit on the day can be lower). The
    limit check picks out which of several nested boundaries the turn-down is for (Scottish turn-down sits behind
    B4, B5, B6, B7 ... at once). Turn-down is measured; the transfer is the model's. */
-const BND_NESO = { B6: "SCOTEX", B4: "SSE_SP2" };  // NESO day-ahead constraint groups on (about) the same boundary
+/* ETYS boundary -> the NESO day-ahead constraint group on (about) the same boundary. Only B6
+   and B4 were mapped until now, so B2, B5, B7 and LE1 carried no NESO limit and never lit on
+   the map even while they were the most overloaded cuts on the system (28 Nov: NKILGRMO at
+   317 % of its limit, invisible here). B5 has TWO cuts — NKILGRMO and SSE_GRMO — so the
+   tighter of the two is used and the other named as its twin in BND_DESC. */
+const BND_NESO = { B2: "SSEN_S", B4: "SSE_SP2", B5: "NKILGRMO", B6: "SCOTEX",
+                   B7: "SSHARN3", LE1: "SEIMPPR23", B15: "ESTEX" };
 const BND_LIM = {                                   // ETYS 2025 present boundary capability (MW) and what sets it
   B0: [1100, "thermal, Shin – Beauly 132 kV"], B1a: [2000, "thermal, Kintore – Tealing 275 kV"], B2: [2800, "thermal, Killin – Errochty 132 kV"],
   B3b: [450, "thermal, Inveraray – Sloy 132 kV"], B4: [4000, "thermal, Tealing – Westfield 275 kV"], B5: [3900, "thermal, Denny North – Lambhill 275 kV"],
@@ -2631,7 +2688,7 @@ function bndRows(k) { return W && W.boundaries ? (W.boundaries.rows[W.boundaries
    transfer NESO meters and publishes, so it is the only one whose modelled figure carries an error
    bar; and it is the only one with a published day-ahead forecast flow (SCOTEX), so that KPI appears
    for it alone. TR_PICK is the manual override — the header buttons, or a click on the map. */
-let TR_PICK = null;                                // null = follow the tightest constrained boundary
+let TR_PICK = "all";                               // "all" (default) | "b6" | a boundary name
 function trSubject() {
   if (TR_PICK === "b6" || TR_PICK === "all") return null;      // the border, or the list of them all
   if (TR_PICK) { const b = bndCross().find(x => x.name === TR_PICK); if (b && BNDON.has(b.name)) return b; }
@@ -2641,51 +2698,72 @@ function trSubject() {
   return best;
 }
 function trTabs(cur) {
+  /* With nothing constrained there are no per-boundary buttons, but "all" and the border
+     still apply. This used to return a bare "modelled" tag, which in the merged panel left a
+     stray word where the switch should be and no way back to the border (Andy, 29 Nov, HD
+     single). */
   const on = [...BNDON].slice(0, 4);
-  if (!on.length) return `<span class="tag">modelled</span>`;
   const all = TR_PICK === "all";
-  return `<span class="rsrc trsrc" role="tablist" aria-label="Transfer panel shows">` +
+  return `<span class="rsrc trsrc" role="tablist" aria-label="Boundary shown">` +
+    `<button type="button" role="tab" data-tb="all"${all ? ' aria-selected="true"' : ""} title="Every constrained boundary at once, Scotland → England first then north to south">all</button>` +
     `<button type="button" role="tab" data-tb="b6"${!cur && !all ? ' aria-selected="true"' : ""} title="The Scotland → England border">Scot → Eng</button>` +
     on.map(n => `<button type="button" role="tab" data-tb="${esc(n)}"${!all && cur && cur.name === n ? ' aria-selected="true"' : ""} title="Constrained boundary ${esc(n)}">${esc(n)}</button>`).join("") +
-    `<button type="button" role="tab" data-tb="all"${all ? ' aria-selected="true"' : ""} title="Every constrained boundary at once, north to south">all</button>` +
     `</span>`;
 }
-P_.transfer = (slot, cfg) => dataCard(slot, "Transfer across a boundary", `<span class="tag">modelled</span>`, b => {
-  const bd = trSubject(), h2 = slot.querySelector(".pn > h2");
-  if (h2) {                                        // title and the subject buttons follow the data
-    const ttl = TR_PICK === "all" ? "Constrained boundaries" : bd ? `Transfer across ${bd.name}` : "Scotland → England transfer";
-    const old = h2.querySelector(".trsrc, .tag"); if (old) old.outerHTML = trTabs(bd);
-    for (const nd of h2.childNodes) if (nd.nodeType === 3 && nd.textContent.trim()) { nd.textContent = ttl; break; }
-    const sel = h2.querySelector(".trsrc");
-    if (sel && !sel._w) { sel._w = 1; sel.addEventListener("click", ev => { const x = ev.target.closest("button[data-tb]");
-      if (!x) return; ev.stopPropagation(); TR_PICK = x.dataset.tb; REFRESH.forEach(f => { try { f(); } catch (e) {} }); }); }
+/* The boundary views, shared by the merged panel (261129.1). The transfer panel and the
+   constraints panel were two presentations of one subject — what is happening across the
+   boundaries — and in three of the five layouts they were stacked in the same column with
+   nothing but a gap between them. They are now one panel: the switch in its heading is the
+   TIME axis (yesterday · today · now), and "now" carries the boundary figures and the NESO
+   group bars one under the other, because both describe the same half-hour. */
+function trHead(name, desc, col) {
+  return `<div class="tr-bh"${col ? ` style="color:${col}"` : ""}>${esc(name)}${
+    desc ? `<span class="tr-bd">${esc(desc)}</span>` : ""}</div>`;
+}
+/* Scotland → England keeps its own three figures: it is the only boundary with a published
+   day-ahead forecast flow, and the only one with a measured error bar. */
+function trB6Html(pre) {
+  const F = curFlow(), sc = bndRows(0).find(r => r.g === "SCOTEX");
+  return `<div class="kpis" style="--kc:3">
+    ${kpi("Modelled now", F ? tn(pre + ":now", F.b6ac + F.b6dc, "g") : "—", "GW", F ? `AC ${gw(F.b6ac)} + HVDC ≈${gw(F.b6dc)} est.${b6Err()}` : "")}
+    ${kpi("NESO forecast", sc ? tn(pre + ":f", sc.f, "g") : "—", "GW", "SCOTEX day-ahead flow")}
+    ${kpi("NESO limit", sc ? tn(pre + ":l", sc.lim, "g") : "—", "GW",
+          "SCOTEX day-ahead limit" + (F && sc && sc.lim > 0
+            ? ` · modelled flow is ${Math.round((F.b6ac + F.b6dc) / sc.lim * 100)} % of it` : ""))}</div>`;
+}
+function trAllHtml() {
+  /* Scotland → England is pinned at the top whether or not it is currently constrained
+     (Andy, 29 Nov). It is the headline boundary and the one figure on this wall with an
+     earned error bar, so it should not be something you go and find under a tab. The rest
+     follow north to south, and the list grows and shrinks as boundaries come and go. */
+  const b6 = bndCross().find(x => x.name === "B6");
+  const rest = bndCross().filter(x => BNDON.has(x.name) && x.name !== "B6")
+    .sort((x, y) => bndLat(y) - bndLat(x));
+  const out = [];
+  if (b6) out.push(`<div class="tr-b">${trHead("B6", "Scotland → England",
+    (bndState(b6) || {}).hi ? BND_HI : BND_LO)}${trB6Html("trA:b6")}</div>`);
+  for (const x of rest) {
+    const st = bndState(x) || {}, g = BND_NESO[x.name];
+    out.push(`<div class="tr-b">${trHead(x.name, g ? (BND_DESC[g] || g) : "", st.hi ? BND_HI : BND_LO)}
+      <div class="kpis" style="--kc:3">${trKpis(x, "trA")}</div></div>`);
   }
-  if (TR_PICK === "all") {
-    /* Every constrained boundary at once, north to south — each shown exactly as the single-boundary
-       view shows it, with the same three figures and the same counting, tinted numbers (Andy,
-       24 Nov: a row of static bars told him less than the figures he had been clicking through). */
-    const list = bndCross().filter(x => BNDON.has(x.name)).sort((x, y) => bndLat(y) - bndLat(x));
-    if (!list.length) { b.innerHTML = `<div class="note">No boundary is constrained at the moment. The panel follows the tightest one as soon as any is.</div>`; slotReflow(slot); return; }
-    b.innerHTML = list.map(x => { const st = bndState(x) || {};
-      return `<div class="tr-b"><div class="tr-bh" style="color:${st.hi ? BND_HI : BND_LO}">${esc(x.name)}</div>
-        <div class="kpis" style="--kc:3">${trKpis(x, "trA")}</div></div>`; }).join("") +
-      `<div class="note" style="margin-top:8px">${list.length} ${list.length > 1 ? "boundaries" : "boundary"} constrained, north to south. The list grows and shrinks as boundaries come and go.
-        <b>The turn-down figures are nested, not additive</b> — these boundaries enclose one another, so largely the same generation is counted behind each.</div>`;
-    slotReflow(slot);
-    return;
-  }
-  if (!bd) {                                       // the border: the only transfer with a forecast and a check
-    const F = curFlow(), sc = bndRows(0).find(r => r.g === "SCOTEX");
-    b.innerHTML = `<div class="kpis" style="--kc:3">
-      ${kpi("Modelled now", F ? tn("tr:now", F.b6ac + F.b6dc, "g") : "—", "GW", F ? `AC ${gw(F.b6ac)} + HVDC ≈${gw(F.b6dc)} est.${b6Err()}` : "")}
-      ${kpi("NESO forecast", sc ? tn("tr:f", sc.f, "g") : "—", "GW", "SCOTEX day-ahead flow")}
-      ${kpi("NESO limit", sc ? tn("tr:l", sc.lim, "g") : "—", "GW", "SCOTEX day-ahead limit")}</div>${noteFold(splitNote(), "transfer")}`;
-    slotReflow(slot);
-    return;
-  }
-  b.innerHTML = `<div class="kpis" style="--kc:3">${trKpis(bd, "tr")}</div>${noteFold(trNote(bd, bndState(bd)), "transfer")}`;
-  slotReflow(slot);
-}, cfg);
+  if (!out.length) return `<div class="note">No boundary is constrained at the moment, and the border figures are not in yet.</div>`;
+  const nc = rest.length;
+  /* Folded away by default: on HD single it was being clipped by the slot, and it is an
+     explanation rather than a reading (Andy, 29 Nov). The fold remembers its state per panel
+     per layout and gives the space back when shut. */
+  return out.join("") + noteFold(`<div class="note" style="margin-top:8px">Scotland → England first, then ${nc ? `${nc} other ${nc === 1 ? "boundary" : "boundaries"} constrained, north to south` : "no other boundary constrained"}.
+    <b>The turn-down figures are nested, not additive</b> — these boundaries enclose one another, so largely the same generation is counted behind each.</div>`, "bndall", "what this list shows");
+}
+function trNowHtml() {
+  const bd = trSubject();
+  if (TR_PICK === "all") return trAllHtml();
+  if (!bd) return trHead("B6", "Scotland → England") + trB6Html("tr") + noteFold(splitNote(), "transfer");
+  const g = BND_NESO[bd.name];
+  return trHead(bd.name, g ? (BND_DESC[g] || g) : "") +
+    `<div class="kpis" style="--kc:3">${trKpis(bd, "tr")}</div>` +
+    noteFold(trNote(bd, bndState(bd)), "transfer");
+}
 /* The measured error on the border transfer, for the caption: the mean absolute error against
    NESO's metered Scottish transfer over the half-hours that have been scored. This is the ONE
    transfer figure on the wall with an earned error bar — no other boundary's flow is published, so
@@ -2750,25 +2828,37 @@ function slotReflow(slot) {
     if (!o.dataset.h0) o.dataset.h0 = parseFloat(o.style.height);
     return parseFloat(o.dataset.t0) > t0;
   });
-  /* What the panel needs: its designed height plus whatever is open inside it. Measuring the panel
-     as a whole does not work here — these panels hold plots sized at height:100%, so the content
-     grows with the box and a measure-and-correct loop chases its own tail (the capacity margin panel
-     ran to 1,382 px doing exactly that). The open block's own height is a fixed quantity, so it is
-     the thing to measure (Andy, 24 Nov). */
+  /* What the panel needs is what its CONTENT needs. Adding the open fold's height to the panel's
+     DESIGNED height was wrong: a panel whose content is short already has slack inside it, so the
+     sum overshot and left blank space under the note (Andy, 29 Nov). Measure instead, with the slot
+     set to auto height so the box stops dictating the answer — which is exactly why this is opt-in:
+     a panel holding a plot at height:100% would collapse to nothing when measured this way, so only
+     panels that set data-flow are measured, and the rest keep the old sum. The panel never shrinks
+     below its designed height, so a short panel does not move the column around. */
   const was = parseFloat(slot.style.height);
-  let extra = 0;
-  for (const nf of slot.querySelectorAll(".nfb")) if (!nf.hidden) extra += Math.ceil(nf.offsetHeight) + 8;
-  let want = Math.max(60, h0 + extra);
-  if (want > h0 && below.length) {                 // only into room the column has: the stage is fixed
-    const last = below.reduce((a, o) => parseFloat(o.dataset.t0) > parseFloat(a.dataset.t0) ? o : a);
-    const room = LAY.h - (parseFloat(last.dataset.t0) + parseFloat(last.dataset.h0)) - 8;
-    want = Math.min(want, h0 + Math.max(0, room));
+  let want;
+  const pn = slot.querySelector(".pn");
+  if (slot.dataset.flow && pn) {
+    const keep = slot.style.height, tr = slot.style.transition;
+    slot.style.transition = "none"; slot.style.height = "auto";
+    const need = Math.ceil(pn.offsetHeight);
+    slot.style.height = keep; void slot.offsetHeight; slot.style.transition = tr;
+    want = Math.max(h0, need);
+  } else {
+    let extra = 0;
+    for (const nf of slot.querySelectorAll(".nfb")) if (!nf.hidden) extra += Math.ceil(nf.offsetHeight) + 8;
+    want = Math.max(60, h0 + extra);
   }
-  if (Math.abs(want - was) < 1) return;
-  slot.style.height = want + "px";
-  const d = want - h0;                             // negative when folded: everything below moves up
+  /* Everything below moves down by the difference, always. Growing OVER the panels beneath was the
+     wrong answer (261129.3) — the column simply gets longer, and fitStage() lets the page scroll
+     when that runs past the window. One scrollbar, on the page, never two. */
+  const d = Math.max(0, want - h0);
+  slot.classList.remove("grown-over"); slot.style.zIndex = "";
+  if (Math.abs(want - was) >= 1) slot.style.height = want + "px";
   for (const o of below) o.style.top = (parseFloat(o.dataset.t0) + d) + "px";
+  fitStage();
 }
+
 document.addEventListener("click", e => {          // delegated: the panels re-render on every refresh
   const t = e.target.closest(".nft"); if (!t) return;
   e.stopPropagation();
@@ -2804,7 +2894,7 @@ const bndDay = () => (W && W.boundaries && W.boundaries.day) || null;
 const bndHM = k => String(k || "").slice(11, 16);
 const bndMin = t => { const m = /^(\d\d):(\d\d)/.exec(t || ""); return m ? (+m[1] * 60 + +m[2]) : null; };
 function bndNote(extra) {
-  return `<div class="note" style="margin-top:10px">Bar = NESO's day-ahead forecast flow (made the day before, before any action), not the flow now; tick = the limit. ${extra || ""}Above the limit, NESO expects to constrain plant behind the boundary, which is normal operation and not an alarm.</div>`;
+  return noteFold(`<div class="note" style="margin-top:10px">Bar = NESO's day-ahead forecast flow (made the day before, before any action), not the flow now; tick = the limit. ${extra || ""}Above the limit, NESO expects to constrain plant behind the boundary, which is normal operation and not an alarm.</div>`, "bndbars", "how to read the bars");
 }
 /* The whole day as a heat grid: every constraint group, every half-hour, coloured by the forecast
    flow against its limit (Andy, 24 Nov). It answers "how dynamic is this" in one picture, and today's
@@ -2846,12 +2936,17 @@ function bndGridHtml(d, cfg, pv) {
     `<div class="bh-key"><span class="faint">% of the group's limit:</span>${[25, 75, 100, 160, 280, 500].map(v => `<span><i style="background:${BND_HEAT(v)}"></i>${v === 500 ? "500+" : v}</span>`).join("")}${hid > 0 ? `<span class="faint">+${hid} group${hid > 1 ? "s" : ""} never near a limit${pv ? " that day" : " today"}</span>` : ""}</div>` +
     `<div class="note" style="margin-top:10px">${pv ? `<b>${esc(d.day_prev || "Yesterday")}</b>, the completed day. ` : ""}Each cell is one group in one half-hour, coloured by NESO's day-ahead forecast flow against that group's limit \u2014 what would flow <b>before</b> NESO acts, not the flow that happened.${pv ? "" : " The outlined column is this half-hour."} Over the limit is normal and not an alarm: the excess is exactly what NESO constrains away, by turning down generation behind the boundary and paying for it.</div>`;
 }
-function bndRowsHtml(rows, cfg) {                   // the per-half-hour bars, unchanged
+function bndRowsHtml(rows, cfg) {                   // the per-half-hour bars
   const nx = Object.fromEntries(bndRows(2).map(r => [r.g, r]));
+  /* The ETYS boundary label (B6, B5 …) goes on every row that has one: short enough to fit
+     every layout, which was the test (Andy, 29 Nov: "if they fit"). The plain-words
+     description does NOT fit — even the widest name column any layout uses is 190 px, and
+     "NKILGRMO B5" already takes most of it — so it stays in the tooltip rather than being
+     shown ellipsised. */
   const mx = Math.max(...rows.map(r => Math.max(r.f, r.lim))) || 1;
   return `<div class="rows">${rows.map(r => { const over = r.f > r.lim, c = over ? "var(--crit)" : r.f / r.lim > .85 ? "var(--warn)" : "var(--accent)";
     const n = nx[r.g], tr = n ? rampFlag(r.f, n.f) : 0;
-    return `<div class="row" style="--rc:${cfg.rc || "150px 1fr 120px 22px"}"><span class="nm" title="NESO constraint group">${esc(r.g)}${BND_DESC[r.g] ? ` <span class="faint">· ${BND_DESC[r.g]}</span>` : ""}</span>
+    return `<div class="row" style="--rc:${cfg.rc || "150px 1fr 120px 22px"}"><span class="nm" title="NESO constraint group ${esc(r.g)}${BND_B[r.g] ? `, on ETYS boundary ${esc(BND_B[r.g])}` : ""}${BND_DESC[r.g] ? ` — ${esc(BND_DESC[r.g])}` : ""}">${esc(r.g)}${BND_B[r.g] ? `<b class="bl">${esc(BND_B[r.g])}</b>` : ""}</span>
       <span class="bar"><i style="left:0;width:${100 * Math.min(r.f, mx) / mx}%;background:${c};opacity:.85"></i><span class="lim" style="left:${100 * r.lim / mx}%"></span></span>
       <span class="val">${tn("bnd:" + r.g, r.f)} <span class="faint">/ ${tn("bndl:" + r.g, r.lim)}</span></span><span class="val tri ${tr > 0 ? "dn" : tr < 0 ? "up" : ""}" data-tk="bnd:${esc(r.g)}" title="forecast flow in an hour">${tr > 0 ? "▲" : tr < 0 ? "▼" : ""}</span></div>`; }).join("")}</div>`;
 }
@@ -2889,36 +2984,41 @@ function bndGapHtml(d) {                            // no rows for this half-hou
       ${ok === false && f.good_t ? `<i>Last good</i><b>${tm(f.good_t)}${f.good_n != null ? ` <span class="faint">· ${f.good_n} rows</span>` : ""}</b>` : ""}</div>`;
 }
 P_.boundaries = (slot, cfg) => {
-  /* Three views, oldest to newest (Andy, 25 Nov). "today" — the windows each group is forecast to
-     spend over its limit — is gone: the day grid says the same thing with every half-hour visible
-     instead of summarised, so it was two presentations of one fact. What replaces it is the SAME
-     grid for yesterday, which is the more useful day of the two: it is a completed day rather than
-     a forecast for one still running. */
+  /* Merged panel (261129.1), with the transfer panel folded in. The heading switch is the
+     TIME axis, oldest to newest (Andy, 25 Nov); "now" holds the boundary figures and then
+     every NESO group against its limit, which were only ever two panels by accident of
+     layout. The subject switch — all (default), the border, or one boundary — sits inside
+     "now", where it applies, rather than in the heading where it would look as though it
+     governed the day grids too. */
   const BV = ["prev", "day", "now"];
-  let view = "day"; try { const v = localStorage.getItem(BND_VIEW_K()); if (BV.includes(v)) view = v; } catch (e) {}
+  let view = "now"; try { const v = localStorage.getItem(BND_VIEW_K()); if (BV.includes(v)) view = v; } catch (e) {}
   slot.innerHTML = `<div class="pn"><h2>Boundary constraints · NESO<span class="tag">day-ahead</span>
-    <span class="rsrc bndsw" hidden><button data-v="prev" title="Yesterday: every group, every half-hour, as a heat grid">yesterday</button><button data-v="day" title="Today: every group, every half-hour, as a heat grid">today</button><button data-v="now" title="Every group's forecast flow against its limit, this half-hour">now</button></span>
+    <span class="rsrc bndsw"><button data-v="prev" title="Yesterday: every group, every half-hour, as a heat grid">yesterday</button><button data-v="day" title="Today: every group, every half-hour, as a heat grid">today</button><button data-v="now" title="This half-hour: transfer and turn-down across each boundary, then every group against its limit">now</button></span>
     <span class="rt" id="bndT"></span></h2><div class="body"></div></div>`;
   const b = $(".body", slot), sw = $(".bndsw", slot), bt = $("#bndT", slot);
   const r = () => {
     try {
       const d = bndDay(), has = !!(d && d.groups && d.groups.length);
       const rows = bndRows(0).slice().sort((a, c) => c.f / c.lim - a.f / a.lim).slice(0, cfg.n || 12);
-      sw.hidden = !has;                            // nothing over a limit today: nothing to switch to
-      const vw = view;                              // every view stands on its own now
+      const vw = view;
       sw.querySelectorAll("button[data-v]").forEach(x => x.classList.toggle("on", x.dataset.v === vw));
-      sw.hidden = !(d && (d.grid || d.grid_prev));
       const pb = sw.querySelector('button[data-v="prev"]'); if (pb) pb.disabled = !(d && d.grid_prev);
+      const db = sw.querySelector('button[data-v="day"]'); if (db) db.disabled = !(d && d.grid);
       if (bt) bt.textContent = (!rows.length ? "" : (W.boundaries.keys[0] || "").slice(11, 16) + " half-hour");
-      if (vw === "day" || vw === "prev") { b.innerHTML = bndGridHtml(d, cfg, vw === "prev"); return; }
-      if (!rows.length) {                           // "now" with no bars: the feed, not the grid, so say which
-        b.innerHTML = bndGapHtml(d) + (has ? `<div class="sep"></div>` + bndWinHtml(d, cfg, true) : "") +
-          `<div class="note" style="margin-top:10px">${has ? "Dimmed: what the last good fetch said about the rest of today. " : ""}NESO publishes a row for every constraint group each half-hour whether or not anything is near its limit, so an empty panel means the data is missing, not that the system is quiet.</div>`;
-        return;
-      }
-      b.innerHTML = bndRowsHtml(rows, cfg) + (d ? `<div class="sep"></div>` + bndTightHtml(d) : "") + bndNote(`▲▼ = forecast flow an hour ahead. `);
+      if (vw === "day" || vw === "prev") { b.innerHTML = bndGridHtml(d, cfg, vw === "prev"); tnScan(b); slotReflow(slot); return; }
+      const bars = !rows.length
+        ? bndGapHtml(d) + (has ? `<div class="sep"></div>` + bndWinHtml(d, cfg, true) : "") +
+          noteFold(`<div class="note" style="margin-top:10px">${has ? "Dimmed: what the last good fetch said about the rest of today. " : ""}NESO publishes a row for every constraint group each half-hour whether or not anything is near its limit, so an empty list means the data is missing, not that the system is quiet.</div>`, "bndbars", "why the list is empty")
+        : bndRowsHtml(rows, cfg) + (d ? `<div class="sep"></div>` + bndTightHtml(d) : "") + bndNote(`▲▼ = forecast flow an hour ahead. `);
+      slot.dataset.flow = "1";                   // plain text flow: slotReflow measures its content
+      b.innerHTML = `<div class="bnd-sub">${trTabs(trSubject())}</div>` + trNowHtml() +
+        `<div class="sep"></div><div class="bnd-sh">Every NESO group, this half-hour</div>` + bars;
+      const sel = b.querySelector(".trsrc");
+      if (sel) sel.addEventListener("click", ev => { const x = ev.target.closest("button[data-tb]");
+        if (!x) return; ev.stopPropagation(); TR_PICK = x.dataset.tb; r(); });
     } catch (e) { b.innerHTML = `<div class="note">— (${esc(e.message)})</div>`; }
     tnScan(b);
+    slotReflow(slot);
   };
   sw.querySelectorAll("button[data-v]").forEach(x => x.onclick = ev => { ev.stopPropagation(); if (view === x.dataset.v) return; view = x.dataset.v;
     try { localStorage.setItem(BND_VIEW_K(), view); } catch (e) {} r(); });
@@ -3326,7 +3426,7 @@ function marginPlot(cv, d, nots) {
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
   const fs = 10 + AXF, mono = css("--mono"); g.font = `${fs}px ${mono}`;
   const t0 = Date.parse(d[0].t), t1 = Date.parse(d[d.length - 1].t), hiV = Math.max(...d.map(x => x.drm));
-  const step = hiV > 24000 ? 10 : 5, top = Math.max(step, Math.ceil(hiV / 1000 / step) * step);
+  const step = axStep(Math.max(0, hiV) / 1000, 5), top = Math.max(step, Math.ceil(hiV / 1000 / step) * step);
   const xL = g.measureText("20").width + 10, xR = w - 6, yT = Math.ceil(fs / 2) + 2, yB = h - fs - 9;
   const X = t => xL + (t - t0) / Math.max(1, t1 - t0) * (xR - xL), Y = v => yB - v / 1000 / top * (yB - yT);
   g.fillStyle = "rgba(255,92,108,.16)"; g.fillRect(xL, Y(1000), xR - xL, yB - Y(1000));
@@ -3360,7 +3460,7 @@ function marginPlot(cv, d, nots) {
       g.fillStyle = "#ff8c96"; g.textBaseline = "bottom"; g.textAlign = "left";
       g.fillText("contingency " + (cont / 1000).toFixed(1), xL + 4, Y(cont) - 2); } }
   g.textBaseline = "middle"; g.textAlign = "right";
-  for (let v = 0; v <= top; v += step) { const y = Y(v * 1000); g.strokeStyle = "#1a2533"; g.lineWidth = 1; g.beginPath(); g.moveTo(xL, y + .5); g.lineTo(xR, y + .5); g.stroke(); g.fillStyle = "#566277"; g.fillText(String(v), xL - 5, y); }
+  axTicks(top, 5).forEach(v => { const y = Y(v * 1000); g.strokeStyle = "#1a2533"; g.lineWidth = 1; g.beginPath(); g.moveTo(xL, y + .5); g.lineTo(xR, y + .5); g.stroke(); g.fillStyle = "#566277"; g.fillText(String(+v.toFixed(2)), xL - 5, y); });
   g.beginPath(); d.forEach((x, i) => { const px = X(Date.parse(x.t)), py = Y(x.drm); i ? g.lineTo(px, py) : g.moveTo(px, py); });
   g.lineTo(X(t1), yB); g.lineTo(X(t0), yB); g.closePath(); g.fillStyle = "rgba(57,217,138,.12)"; g.fill();
   g.beginPath(); d.forEach((x, i) => { const px = X(Date.parse(x.t)), py = Y(x.drm); i ? g.lineTo(px, py) : g.moveTo(px, py); }); g.strokeStyle = "#39d98a"; g.lineWidth = 1.8; g.stroke();
@@ -3628,24 +3728,24 @@ async function drawNodeChart(cv, n) {
 function renderNodePanels() { document.querySelectorAll(".nodebody").forEach(renderNode); }
 
 /* ---------------- layouts (HD 1920 x 1080, ultrawide 5120 x 1440) ---------------- */
-const UWV = { "--mk": "12.5px", "--h2": "13px", "--kv": "34px", "--kk": "11px", "--ks": "12px", "--rf": "14px", "--lf": "13px", "--nf": "12px", "--ttl": "24px", "--clk": "22px", "--bh": "14px", "--rg": "9px", "--zb": "13px" };
+const UWV = { "--mk": "12.5px", "--h2": "13px", "--kv": "34px", "--kk": "11px", "--ks": "12px", "--rf": "14px", "--lf": "13px", "--nf": "12px", "--ttl": "24px", "--clk": "22px", "--bh": "14px", "--rg": "9px", "--zb": "13px", "--bhf": "17px" };
 const LAYOUTS = {
   hd: { label: "1920 × 1080", w: 1920, h: 1080, sub: "Single screen · 1920 × 1080", vars: {}, slots: [
     ["header", 0, 0, 1920, 52], ["map", 12, 62, 700, 1006, { font: 10, labels: 32, src: 1 }],
-    ["system", 724, 62, 590, 262, { spark: 56 }], ["mix", 724, 334, 590, 300, { n: 8 }], ["transfer", 724, 644, 590, 118], ["movers", 724, 772, 590, 296, { n: 4 }],
-    ["boundaries", 1326, 62, 582, 330, { n: 8 }], ["ics", 1326, 402, 582, 330], ["node", 1326, 742, 582, 326, { n: 4 }] ] },
+    ["system", 724, 62, 590, 262, { spark: 56 }], ["mix", 724, 334, 590, 300, { n: 8 }], ["movers", 724, 644, 590, 424, { n: 4 }],
+    ["boundaries", 1326, 62, 582, 430, { n: 8 }], ["ics", 1326, 502, 582, 290], ["node", 1326, 802, 582, 266, { n: 4 }] ] },
   uw: { label: "5120 × 1440", w: 5120, h: 1440, sub: "Single screen · 5120 × 1440", vars: UWV,
-    stack: ["transfer", "boundaries", "movers", "regions", "outages"], slots: [
+    stack: ["boundaries", "movers", "regions", "outages"], slots: [
     ["header", 0, 0, 5120, 60, { read: 1 }],
     ["freq", 20, 74, 880, 330], ["margin", 20, 418, 880, 200], ["mix", 20, 632, 880, 400], ["demandTrend", 20, 1046, 880, 180, { h: 120 }], ["price", 20, 1240, 880, 180, { h: 86 }],
-    ["transfer", 920, 74, 880, 150], ["boundaries", 920, 238, 880, 450, { n: 13, rc: "190px 1fr 140px 26px", wrc: "190px 1fr 170px" }], ["movers", 920, 702, 880, 250, { n: 5 }],
+    ["boundaries", 920, 74, 880, 614, { n: 13, rc: "190px 1fr 140px 26px", wrc: "190px 1fr 170px" }], ["movers", 920, 702, 880, 250, { n: 5 }],
     ["regions", 920, 966, 880, 227], ["outages", 920, 1205, 880, 215, { only: "out" }],
     ["map", 1820, 74, 1020, 1346, { font: 12, labels: 60 }], ["zoom", 2860, 74, 1320, 1346, { font: 13, preset: 0 }],
     ["ics", 4200, 74, 900, 340, { rc: "200px 1fr 90px 30px 96px", fit: 1 }], ["powercuts", 4200, 428, 900, 400, { n: 5 }],
     ["node", 4200, 842, 900, 578, { n: 8, chart: 1, grow: "powercuts" }] ] },
   d1: { label: "Dual · screen 1 (5120 × 1440)", w: 5120, h: 1440, sub: "Dual screen · screen 1 of 2 · network", vars: UWV, slots: [
     ["header", 0, 0, 5120, 60],
-    ["transfer", 20, 74, 880, 150], ["boundaries", 20, 238, 880, 640, { n: 18, rc: "190px 1fr 140px 26px" }], ["legend", 20, 892, 880, 528],
+    ["boundaries", 20, 74, 880, 804, { n: 18, rc: "190px 1fr 140px 26px" }], ["legend", 20, 892, 880, 528],
     ["map", 920, 74, 1020, 1346, { font: 12, labels: 60 }], ["zoom", 1960, 74, 2300, 1346, { font: 14, preset: 0 }],
     ["ics", 4280, 74, 820, 470, { rc: "180px 1fr 84px 28px 90px" }], ["topflows", 4280, 558, 820, 862, { n: 20 }] ] },
   d2: { label: "Dual · screen 2 (1920 × 1080)", w: 1920, h: 1080, sub: "Dual screen · screen 2 of 2 · system", vars: {}, slots: [
@@ -3655,7 +3755,7 @@ const LAYOUTS = {
     ["node", 1276, 62, 632, 600, { n: 6, chart: 1 }], ["outages", 1276, 672, 632, 396, { n: 8 }] ] },
   h1: { label: "Dual HD · screen 1", w: 1920, h: 1080, sub: "Dual HD · screen 1 of 2 · network", vars: {}, slots: [
     ["header", 0, 0, 1920, 52], ["map", 12, 62, 620, 1006, { font: 10, labels: 26, compact: 1 }], ["zoom", 644, 62, 720, 1006, { font: 11, preset: 0 }],
-    ["transfer", 1376, 62, 532, 118], ["boundaries", 1376, 190, 532, 470, { n: 11, rc: "120px 1fr 112px 20px" }], ["ics", 1376, 670, 532, 398, { rc: "116px 1fr 62px 20px 70px" }] ] },
+    ["boundaries", 1376, 62, 532, 598, { n: 11, rc: "120px 1fr 112px 20px" }], ["ics", 1376, 670, 532, 398, { rc: "116px 1fr 62px 20px 70px" }] ] },
   h2: { label: "Dual HD · screen 2", w: 1920, h: 1080, sub: "Dual HD · screen 2 of 2 · system", vars: {}, slots: [
     ["header", 0, 0, 1920, 52],
     ["system", 12, 62, 620, 240, { noFreq: 1 }], ["mix", 12, 312, 620, 330], ["margin", 12, 652, 620, 190, { h: 80 }], ["warnings", 12, 852, 620, 216],
@@ -3690,7 +3790,27 @@ else if (!LAYOUTS[MODE]) { try { MODE = localStorage.getItem(MODE_KEY); } catch 
 let FIRST = !LAYOUTS[MODE]; if (FIRST) MODE = "hd";
 let LAY = LAYOUTS[MODE];
 function stageScale() { const k = LAY.narrow ? innerWidth / LAY.w : Math.min(innerWidth / LAY.w, innerHeight / LAY.h); return isFinite(k) && k > 0 ? k : 1; }
-function fitStage() { const st = $("#stage"), k = stageScale(); st.style.width = LAY.w + "px"; st.style.height = LAY.h + "px"; st.style.transform = LAY.narrow ? `scale(${k})` : `translate(${(innerWidth - LAY.w * k) / 2}px,${(innerHeight - LAY.h * k) / 2}px) scale(${k})`; }
+/* The stage is normally LAY.h tall and scaled to fit the window. When an open note has pushed a
+   column past the bottom it grows to hold it — at the SAME scale, so nothing shrinks to make room —
+   and the page scrolls. Vertical centring is dropped while grown, so scrolling starts at the top. */
+function stageHeight() {
+  const st = $("#stage"); if (!st) return LAY.h;
+  let b = LAY.h;
+  for (const o of st.querySelectorAll(".slot")) {
+    if (o.closest(".colstack") || !o.style.top || !o.style.height) continue;
+    b = Math.max(b, parseFloat(o.style.top) + parseFloat(o.style.height) + 12);
+  }
+  return Math.round(b);
+}
+function fitStage() {
+  const st = $("#stage"), k = stageScale(), h = stageHeight(), grown = h > LAY.h + 1;
+  st.style.width = LAY.w + "px"; st.style.height = h + "px";
+  const tx = (innerWidth - LAY.w * k) / 2, ty = grown ? 0 : (innerHeight - LAY.h * k) / 2;
+  st.style.transform = LAY.narrow ? `scale(${k})` : `translate(${tx}px,${ty}px) scale(${k})`;
+  const tall = h * k > innerHeight + 1;
+  document.documentElement.style.overflowY = tall ? "auto" : "";
+  document.body.style.height = tall ? Math.ceil(h * k) + "px" : "";
+}
 /* What a collapsed panel says on its heading bar (261122.12), so shutting one does not hide what it
    knows: its headline item, in its own terms. Each is cheap and returns {html, cls} or nothing. */
 const COL_SUM = {

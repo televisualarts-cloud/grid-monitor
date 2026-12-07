@@ -1,6 +1,6 @@
 # rain_probe.py — read-only rainfall-alert DIAGNOSTIC probe for GB Energy Monitor
 #
-# Build 261120.1  (version = YYMMDD.N in UT; bump on every change to this file)
+# Build 261207.1  (version = YYMMDD.N in UT; bump on every change to this file)
 # Change history: CHANGELOG.md
 #
 # Purpose: each refresh cycle, evaluate the rain signals we have (model-at-home,
@@ -350,6 +350,9 @@ def compass(bearing, spoken=False):
 def _round5(x): return int(round(x / 5.0) * 5)
 
 
+RG_MAX_MMH = 400.0   # mm/h a real gauge cannot exceed (see grid_server EA_RAIN_MAX_MMH)
+
+
 def _gmm(g):
     """Unified precip RATE (mm/h) for a physical gauge. EA gauges arrive with a
     15-minute bucket total in 'mm' and the same value already converted to a rate
@@ -358,7 +361,21 @@ def _gmm(g):
     conversion. Everything here (INTENSITY, ARC_DETECT_MMH, FRONT_*) is mm/h, so
     this is the single read for gauge intensity."""
     v = g.get("mm_h")
-    return v if v is not None else g.get("mm")
+    if v is None:
+        v = g.get("mm")
+    # A gauge reading that cannot be real must never reach the intensity bands or
+    # the spoken alerts. grid_server rejects these at ingest (EA_RAIN_MAX_MMH), and
+    # a rejected reading arrives with both fields None; this is the second line of
+    # defence, so the probe is safe on its own whatever a caller hands it. On
+    # 7 Dec 2026 EA gauge 49151 published 19,992,130 mm in a 15-minute bucket —
+    # 79,968,520 mm/h — and nothing on the path questioned it (Andy, 7 Dec).
+    if v is None:
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if (v < 0 or v > RG_MAX_MMH) else v
 
 
 # ───────────────────────── persistent state ─────────────────────────────────

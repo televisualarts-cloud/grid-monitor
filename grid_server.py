@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # GB Energy Monitor - data backend
-# Build 261122.2  (version = YYMMDD.N in UT; bump on every change to this file)
+# Build 261207.1  (version = YYMMDD.N in UT; bump on every change to this file)
 # Change history: CHANGELOG.md
 # Copyright (c) 2026 Andy Smith, G7IZU
 #
@@ -123,17 +123,88 @@ except Exception:
 # Background sampler: fetch + log one history row every POWERCUTS_SAMPLE_S and cache the
 # latest snapshot, so the endpoint is instant and history rows land at the sample cadence
 # (not once per browser request). Aligned to the slowest DNO feed (~15 min); 300 s is safe.
+#
+# Escalation. Demand disconnection arrives as a step, not a ramp, and in normal running this
+# sampler is the slowest link in the chain, so it tightens to POWERCUTS_SAMPLE_FAST_S when
+# any of three things says disconnection is plausible:
+#   * frequency below POWERCUTS_ESC_HZ (49.8 Hz, the bottom of NESO's normal operational
+#     band). Automatic low-frequency demand disconnection operates from POWERCUTS_LFDD_HZ
+#     (48.8 Hz) with no instruction and no notice — on 9 Aug 2019 it shed 1,152,878
+#     customers in seconds — so frequency is the only one of the three that can LEAD the
+#     event instead of following it.
+#   * a NESO DEMAND_CONTROL or HRDR notice in force (SYSWARN, already classified upstream).
+#   * the mass-disconnection detector already at watch or alarm.
+# powercuts.set_escalation() drops that module's per-source cache TTL in step, so a fast
+# sample really refetches instead of replaying the last one. Normal running is unchanged:
+# no extra calls, no extra quota.
 _powercuts_snap = {"data": None, "ts": 0}
-POWERCUTS_SAMPLE_S = 300
+POWERCUTS_SAMPLE_S = 300         # normal cadence
+POWERCUTS_SAMPLE_FAST_S = 60     # cadence while escalated
+POWERCUTS_ESC_HZ = 49.8          # below NESO's normal operational band -> escalate
+POWERCUTS_LFDD_HZ = 48.8         # automatic demand disconnection operates at/below this
+POWERCUTS_DC_TTL = 300           # cache for the SYSWARN demand-control check
+_pc_esc = {"dc": False, "ts": 0.0, "level": None}
+
+
+def _pc_demand_control():
+    """True while NESO has a demand-control or high-risk-of-demand-reduction notice in
+    force. Cached for POWERCUTS_DC_TTL so the fast loop doesn't refetch SYSWARN every
+    minute. Never raises."""
+    now = time.time()
+    if _pc_esc["ts"] and now - _pc_esc["ts"] < POWERCUTS_DC_TTL:
+        return _pc_esc["dc"]
+    dc = False
+    try:
+        for w in (globals().get("get_warnings", lambda: [])() or []):
+            if w.get("status") == "in force" and w.get("kind") in ("DEMAND_CONTROL", "HRDR"):
+                dc = True
+                break
+    except Exception:
+        pass
+    _pc_esc["dc"] = dc
+    _pc_esc["ts"] = now
+    return dc
+
+
+def _powercuts_decorate(snap, hz, dc):
+    """Attach the mass-disconnection verdict, the not-fully-reporting flag and the
+    escalation inputs to a snapshot. The history tail is local: the endpoint attaches its
+    own over the requested window, so keeping one here would only waste memory."""
+    try:
+        tail = _powercuts.history_tail(1, now=snap["generated"])
+        snap["mass"] = _powercuts.mass_disconnection(tail, now=snap["generated"],
+                                                     demand_control=dc, hz=hz)
+        snap["degraded"] = _powercuts._degraded(snap)
+        snap["escalation"] = {
+            "hz": hz, "demand_control": dc,
+            "esc_hz": POWERCUTS_ESC_HZ, "lfdd_hz": POWERCUTS_LFDD_HZ,
+            "below_operational": hz is not None and hz < POWERCUTS_ESC_HZ,
+            "lfdd_region": hz is not None and hz <= POWERCUTS_LFDD_HZ,
+            "sample_s": POWERCUTS_SAMPLE_S, "sample_fast_s": POWERCUTS_SAMPLE_FAST_S,
+        }
+    except Exception:
+        snap.setdefault("mass", None)
+    return snap
+
 
 def _powercuts_sampler():
     import time as _t
     while True:
+        fast = False
         try:
+            # _freq_last is defined further down this module; the sampler thread starts
+            # before that line runs, so read it defensively rather than importing a name.
+            hz = (globals().get("_freq_last") or {}).get("hz")
+            dc = _pc_demand_control()
             _snap = _powercuts.collect()
             _powercuts.log_sample(_snap)
+            _powercuts_decorate(_snap, hz, dc)
             _powercuts_snap["data"] = _snap
             _powercuts_snap["ts"] = _t.time()
+            _pc_esc["level"] = (_snap.get("mass") or {}).get("level")
+            fast = bool(dc
+                        or (hz is not None and hz < POWERCUTS_ESC_HZ)
+                        or _pc_esc["level"] in ("watch", "alarm"))
             if _windcuts is not None:
                 try:
                     _windcuts.observe(_snap)     # join current wind, fold into the model
@@ -141,7 +212,11 @@ def _powercuts_sampler():
                     pass
         except Exception:
             pass
-        _t.sleep(POWERCUTS_SAMPLE_S)
+        try:
+            _powercuts.set_escalation(fast)
+        except Exception:
+            pass
+        _t.sleep(POWERCUTS_SAMPLE_FAST_S if fast else POWERCUTS_SAMPLE_S)
 
 if _powercuts is not None:
     import threading as _pc_th
@@ -163,6 +238,35 @@ except Exception:            # never let a missing/broken probe stop the server
 # autonomously whether or not a page is open. PCLP updates hourly, so 3600 s fits; the
 # GasState is held in memory across cycles so the dwell + per-hour baseline build up.
 _gas_probe_snap = {"data": None, "ts": 0}
+
+
+def _gas_demand_for_cover():
+    """(mcm, basis, day, curve) for the days-of-gas figure: the gas day's FORECAST TOTAL demand
+    where gas_probe has one, else National Gas's latest instantaneous flow rate, flagged as such,
+    plus the SEVEN-DAY FORWARD CURVE that turns days of cover into a run-down.
+
+    They are not the same quantity. `get_gas()`'s "demand_total" is the newest `flowRate` from the
+    site detail — a rate quoted in mcm/d, swinging with the morning and evening peaks — so
+    dividing stock by it answered "how long at the rate this minute" under a label that said "at
+    today's demand" (Andy, 29 Nov). PUBOB623 is the day's forecast total, which is the figure the
+    label was always claiming. It is published D+1 from about 13:10, so from the afternoon the
+    newest one is TOMORROW's; `demand_fc_for` carries the day so the page can say which."""
+    try:
+        gp = _gas_probe_snap.get("data") if _gas_probe is not None else None
+        fresh = gp and (time.time() - (_gas_probe_snap.get("ts") or 0)) <= GAS_PROBE_MAX_AGE_S
+        sg = (gp or {}).get("signals") or {}
+        curve = (sg.get("demand_curve") or []) if fresh else []
+        if fresh and sg.get("demand_fc"):
+            return (sg["demand_fc"], "forecast",
+                    (str(sg.get("demand_fc_for") or "")[:10] or None), curve)
+    except Exception:
+        curve = []
+    g = _gas_cache.get("data") or {}
+    if not g.get("error") and g.get("demand_total") is not None:
+        # a rate, not a day's total — but the forward curve is still the right divisor set, so it
+        # is passed anyway and the page labels the headline sentence as a rate
+        return g["demand_total"], "rate", None, curve
+    return None, None, None, curve
 GAS_PROBE_SAMPLE_S = 3600
 
 def _gas_probe_sampler():
@@ -5797,6 +5901,54 @@ _ea_cache = {}            # keyed by (lat,lon,dist) -> {"data":..., "ts":...}
 EA_TTL = 300              # 5 min; readings change at most every 15 min
 _ea_rain_peak = {}        # measure @id -> [[reading_ts, mm_h], ...]: 2h peak-hold for the card border
 EA_PEAK_WINDOW_S = 2 * 3600
+
+# A rainfall reading that cannot be real. On 7 Dec 2026 EA gauge 49151 (St Cleer)
+# published 19,992,130 mm in one 15-minute bucket between two dropouts; every other
+# reading on that gauge that day was 0.0, and every other gauge within 20 km read
+# 0.00-0.03 mm. Nothing checked it, so it became 79,968,520 mm/h: it fired an
+# "extremely heavy rain within 25 km" alert, held the card at top of scale for the
+# two-hour peak window, and locked the page when the gauge was clicked (Andy, 7 Dec).
+#
+# The cap is a RATE, so it holds whatever period a measure reports on. 400 mm/h is
+# 100 mm in a 15-minute bucket. For scale, the highest 15-minute fall ever recorded
+# anywhere is about 198 mm (Plumb Point, Jamaica, 1916) — roughly 790 mm/h — and UK
+# short-duration extremes are far below that, so this rejects corruption and nothing
+# a British gauge could legitimately see. Negative rainfall is impossible too.
+EA_RAIN_MAX_MMH = 400.0
+
+
+def _ea_rain_suspect(val, period_s=900):
+    """True when a rainfall reading cannot be a real measurement.
+
+    A rejected reading is NOT turned into 0: that would read as "dry", which is a
+    claim the gauge has not made. It is carried as not-known and marked, the same
+    way a reading too old to describe the present is."""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return True
+    if v < 0:
+        return True
+    try:
+        p = float(period_s or 900) or 900.0
+    except (TypeError, ValueError):
+        p = 900.0
+    return (v * 3600.0 / p) > EA_RAIN_MAX_MMH
+
+
+def _ea_meas_is_rain(meas):
+    """Whether a measure id is a rainfall measure (the id encodes its parameter)."""
+    return "rainfall" in str(meas or "").lower()
+
+
+def _ea_meas_period(meas):
+    """Seconds per bucket from a measure id ("...-t-15_min-mm"), 900 if not stated."""
+    m = str(meas or "").lower()
+    for tag, secs in (("15_min", 900), ("1_min", 60), ("5_min", 300),
+                      ("30_min", 1800), ("hourly", 3600), ("daily", 86400)):
+        if tag in m:
+            return secs
+    return 900
 _ea_rain_cache = {}       # rain-only overviews (background watcher) — same key
 _ea_floods_cache = {"data": None, "ts": 0}
 _ea_floods_good = {"data": None, "ts": 0}      # last SUCCESSFUL national floods reply
@@ -6761,10 +6913,17 @@ def _ea_collect_rainfall(out, lat, lon, dist, latest):
                 # rate and carry BOTH: mm_h drives all comparison/colour/alerts,
                 # the raw bucket 'mm' stays for honest display.
                 _per = m.get("period") or 900
-                try:
-                    _mmh = round(float(val) * 3600.0 / float(_per), 2) if _per else None
-                except (TypeError, ValueError):
+                # A reading that cannot be real is carried as not-known and marked,
+                # never as 0 (see EA_RAIN_MAX_MMH): it must not reach the intensity
+                # bands, the spoken alerts, the peak hold or the chart.
+                _bad = _ea_rain_suspect(val, _per)
+                if _bad:
                     _mmh = None
+                else:
+                    try:
+                        _mmh = round(float(val) * 3600.0 / float(_per), 2) if _per else None
+                    except (TypeError, ValueError):
+                        _mmh = None
                 # 2h peak-hold for the card border: the highest rate this gauge
                 # has reported in the last two hours, so the border reflects recent
                 # activity even after the rain stops. Keyed by reading time (ages out
@@ -6773,7 +6932,7 @@ def _ea_collect_rainfall(out, lat, lon, dist, latest):
                 _now = time.time()
                 _rt = _ea_parse_dt(dt) or _now
                 buf = [e for e in _ea_rain_peak.get(mid, []) if _now - e[0] <= EA_PEAK_WINDOW_S]
-                if _mmh is not None and (not buf or buf[-1][0] != _rt):
+                if not _bad and _mmh is not None and (not buf or buf[-1][0] != _rt):
                     buf.append([_rt, _mmh])
                 if buf:
                     _ea_rain_peak[mid] = buf
@@ -6787,7 +6946,16 @@ def _ea_collect_rainfall(out, lat, lon, dist, latest):
                     "period_s": m.get("period"),
                     "lat": _ea_num(it.get("lat")),
                     "lon": _ea_num(it.get("long")),
-                    "mm": val, "mm_h": _mmh, "mm_h_max2h": _peak, "dt": dt,
+                    # `mm` and `mm_h` are both None on a rejected reading: rain_probe
+                    # falls back from mm_h to mm, so leaving the raw value in `mm`
+                    # would feed the garbage straight back to the spoken alerts. The
+                    # raw figure is kept beside them so the page can say what came in.
+                    "mm": None if _bad else val,
+                    "mm_h": None if _bad else _mmh,
+                    "mm_h_max2h": None if _bad else _peak,
+                    "mm_raw": val if _bad else None,
+                    "suspect": True if _bad else None,
+                    "dt": dt,
                 })
         # distance from the user's location (local calc, no API), rounded
         # to a ~5-km bucket for a rough "how far" sense.
@@ -7313,7 +7481,7 @@ def get_ea_station(ref):
         return c["data"]
     out = {"ref": ref, "label": None, "river": None, "town": None,
            "measures": [], "series": {}, "scale": {}, "downscale": {},
-           "attribution": EA_ATTRIB, "error": None}
+           "attribution": EA_ATTRIB, "error": None, "rejected": 0}
     try:
         # Station metadata + scales
         meta = fetch_json(f"{EA_BASE}/id/stations/{urllib.parse.quote(ref)}",
@@ -7330,22 +7498,34 @@ def get_ea_station(ref):
         rd = fetch_json(
             f"{EA_BASE}/id/stations/{urllib.parse.quote(ref)}/readings"
             f"?_sorted&_limit=400", timeout=30)
+        _rej = 0
         for r in (rd.get("items") or []):
             meas = r.get("measure")
             val = _ea_num(r.get("value"))
             dt = r.get("dateTime")
             if meas is None or val is None or dt is None:
                 continue
+            # The chart and the 24-hour total read this series, so the same cap has
+            # to hold here: the live overview only carries a station's LATEST value,
+            # and a bad reading stays in the 24-hour history long after it.
+            if _ea_meas_is_rain(meas) and _ea_rain_suspect(val, _ea_meas_period(meas)):
+                out["series"].setdefault(meas, []).append(
+                    {"t": dt, "v": None, "raw": val, "suspect": True})
+                _rej += 1
+                continue
             out["series"].setdefault(meas, []).append({"t": dt, "v": val})
+        out["rejected"] = _rej
         # measures list summary
         for meas, pts in out["series"].items():
             pts.sort(key=lambda p: p["t"])
             # measure id string encodes parameter + qualifier; expose the tail
             tail = meas.rsplit("/", 1)[-1]
+            _ok = [p for p in pts if p.get("v") is not None]
             out["measures"].append({"measure": meas, "id": tail,
                                     "n": len(pts),
-                                    "latest": pts[-1]["v"] if pts else None,
-                                    "latest_t": pts[-1]["t"] if pts else None})
+                                    "rejected": sum(1 for p in pts if p.get("suspect")),
+                                    "latest": _ok[-1]["v"] if _ok else None,
+                                    "latest_t": _ok[-1]["t"] if _ok else None})
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"
     _ea_station_cache[ref] = {"data": out, "ts": time.time()}
@@ -7591,9 +7771,9 @@ def _gas_alerts():
         pass
     try:
         if _gas_storage is not None:
-            g = _gas_cache.get("data") or {}
-            dem = g.get("demand_total") if not g.get("error") else None
-            gs = _gas_storage.get_gas_storage(demand_mcm_d=dem) or {}
+            dem, dbasis, dday, dcurve = _gas_demand_for_cover()
+            gs = _gas_storage.get_gas_storage(demand_mcm_d=dem, demand_basis=dbasis,
+                                              demand_day=dday, demand_curve=dcurve) or {}
             dg, uk, eu = gs.get("days_of_gas"), gs.get("uk"), gs.get("eu") or {}
             if dg and dg.get("total_days") is not None:
                 td = dg["total_days"]
@@ -9324,9 +9504,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"status": "unavailable", "error": "gas_storage module not installed"}, 503)
                 return
             try:
-                g = _gas_cache.get("data") or {}
-                dem = g.get("demand_total") if not g.get("error") else None
-                self._send_json(_gas_storage.get_gas_storage(demand_mcm_d=dem))
+                dem, dbasis, dday, dcurve = _gas_demand_for_cover()
+                self._send_json(_gas_storage.get_gas_storage(demand_mcm_d=dem,
+                                                             demand_basis=dbasis, demand_day=dday,
+                                                             demand_curve=dcurve))
             except Exception as e:
                 self._send_json({"status": "error", "error": f"{type(e).__name__}: {e}"}, 500)
         elif self.path.startswith("/api/gas-daily"):
@@ -9548,6 +9729,8 @@ class Handler(BaseHTTPRequestHandler):
             snap = _powercuts_snap["data"]
             if snap is None:                      # sampler hasn't produced one yet
                 snap = _powercuts.collect(); _powercuts.log_sample(snap)
+                _powercuts_decorate(snap, (globals().get("_freq_last") or {}).get("hz"),
+                                    _pc_demand_control())
                 _powercuts_snap["data"] = snap; _powercuts_snap["ts"] = time.time()
             out = dict(snap)
             out["history"] = _powercuts.history_tail(hrs, now=snap["generated"])
